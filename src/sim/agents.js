@@ -1,7 +1,13 @@
-// Pure JS Contract Net satellite agents and negotiation (no React, Three.js, or LLM).
-// Each agent sees only its own satellite state and the messages it receives.
+// Pure JS Contract Net satellite agents, negotiation, and mission coordination
+// (no React, Three.js, or LLM). Each agent sees only its own state and messages it receives.
+
+import { detectConjunctions } from './simulation.js';
+import { proposeAvoidanceManoeuvres, validateManoeuvre } from './validator.js';
+import { createMessageBus, getSatelliteGroup } from './messageBus.js';
 
 export const NEGOTIATION_TIMEOUT_SECONDS = 4;
+export const HEARTBEAT_INTERVAL_SECONDS = 1;
+export const LEASE_DURATION_SECONDS = 4;
 export const MIN_FUEL_TO_BID = 40;
 export const MIN_BATTERY_TO_BID = 35;
 export const MAX_INCLINATION_DELTA_DEG = 35;
@@ -34,9 +40,11 @@ function createAgent(id, assignedMissionIds) {
   let ownState = null;
   const inbox = [];
   const missions = new Set(assignedMissionIds);
+  const peerKnowledge = new Map();
 
   return {
     id,
+    group: getSatelliteGroup(id),
     updateState(satState) {
       // Agent only stores a shallow copy of its own state.
       ownState = satState
@@ -52,6 +60,12 @@ function createAgent(id, assignedMissionIds) {
     },
     getOwnState() {
       return ownState;
+    },
+    recordPeerState(peerId, state, timestamp) {
+      peerKnowledge.set(peerId, { state: { ...state }, timestamp });
+    },
+    getPeerKnowledge() {
+      return new Map(peerKnowledge);
     },
     getAssignedMissions() {
       return Array.from(missions);
@@ -125,6 +139,7 @@ function createAgent(id, assignedMissionIds) {
     reset(initialMissionIds) {
       ownState = null;
       inbox.length = 0;
+      peerKnowledge.clear();
       missions.clear();
       initialMissionIds.forEach((m) => missions.add(m));
     },
@@ -132,22 +147,49 @@ function createAgent(id, assignedMissionIds) {
 }
 
 function cloneMissions(missionDefs) {
-  return missionDefs.map((m) => ({ ...m }));
+  return missionDefs.map((m) => ({
+    ...m,
+    version: 1,
+    leaseExpiresAt: LEASE_DURATION_SECONDS,
+    provisionalClaims: [],
+  }));
 }
 
 export function createAgentCoordinator(options = {}) {
   const timeoutSeconds = options.timeoutSeconds ?? NEGOTIATION_TIMEOUT_SECONDS;
   const replyIntervalSeconds = options.replyIntervalSeconds ?? 0.1;
+  const leaseDurationSeconds = options.leaseDurationSeconds ?? LEASE_DURATION_SECONDS;
+  const heartbeatIntervalSeconds = options.heartbeatIntervalSeconds ?? HEARTBEAT_INTERVAL_SECONDS;
   const missionDefs = options.missions ?? INITIAL_MISSIONS;
+  const proposeFn = options.proposeManoeuvres ?? proposeAvoidanceManoeuvres;
 
+  const messageBus = createMessageBus();
   let missions = cloneMissions(missionDefs);
   const agents = new Map();
   const messageLog = [];
   const handledIncidents = new Set();
   const pendingReplies = [];
+  let orbitOverrides = {};
+  let fuelDeductions = {};
+  let manoeuvreResult = null;
   let activeNegotiation = null;
   let lastNegotiation = null;
+  let lastHeartbeatAt = -Infinity;
+  let lastSimTime = 0;
   let seq = 0;
+
+  function reconcileMissions() {
+    // Guarantee every mission has exactly one owner across mission records and agent sets.
+    for (const mission of missions) {
+      for (const agent of agents.values()) {
+        if (agent.id === mission.ownerId) {
+          agent.acceptAward(mission.id);
+        } else {
+          agent.releaseTask(mission.id);
+        }
+      }
+    }
+  }
 
   function ensureAgents(satellites) {
     if (agents.size > 0) return;
@@ -161,18 +203,303 @@ export function createAgentCoordinator(options = {}) {
     const entry = { id: ++seq, ...msg };
     messageLog.push(entry);
 
-    if (entry.to === 'ALL') {
-      for (const agent of agents.values()) {
-        if (agent.id !== entry.from) agent.receiveMessage(entry);
-      }
-    } else if (agents.has(entry.to)) {
-      agents.get(entry.to).receiveMessage(entry);
-    }
+    const recipientIds = Array.from(agents.keys());
+    messageBus.send(entry, recipientIds, (targetId, deliveredMsg) => {
+      agents.get(targetId)?.receiveMessage(deliveredMsg);
+    });
 
     return entry;
   }
 
-  function closeNegotiation(simTime) {
+  function broadcastHeartbeats(simTime) {
+    if (simTime - lastHeartbeatAt < heartbeatIntervalSeconds - 1e-9) return;
+    lastHeartbeatAt = simTime;
+
+    const recipientIds = Array.from(agents.keys());
+    for (const sender of agents.values()) {
+      const state = sender.getOwnState();
+      if (!state) continue;
+
+      const hb = {
+        time: simTime,
+        type: 'HEARTBEAT',
+        from: sender.id,
+        to: 'ALL',
+        state,
+      };
+      messageBus.send(hb, recipientIds, (targetId, msg) => {
+        agents.get(targetId)?.recordPeerState(msg.from, msg.state, simTime);
+      });
+
+      // Keep self-knowledge fresh for onboard validator checks.
+      sender.recordPeerState(sender.id, state, simTime);
+
+      // Renew leases for missions owned by healthy, active sender.
+      for (const mission of missions) {
+        if (mission.ownerId === sender.id && !messageBus.isPartitioned()) {
+          mission.leaseExpiresAt = simTime + leaseDurationSeconds;
+        }
+      }
+    }
+  }
+
+  function evaluateProvisionalClaims(simTime) {
+    if (!messageBus.isPartitioned()) return;
+
+    for (const mission of missions) {
+      if (simTime < mission.leaseExpiresAt - 1e-9) continue;
+      const ownerGroup = getSatelliteGroup(mission.ownerId);
+      const otherGroup = ownerGroup === 'A' ? 'B' : 'A';
+
+      if (mission.provisionalClaims.some((c) => c.group === otherGroup)) continue;
+
+      // Pick lowest-ID healthy eligible satellite in the unreachable group.
+      const candidates = Array.from(agents.values())
+        .filter((agent) => {
+          if (getSatelliteGroup(agent.id) !== otherGroup) return false;
+          const st = agent.getOwnState();
+          return (
+            st &&
+            st.status !== 'Alert' &&
+            st.fuel >= MIN_FUEL_TO_BID &&
+            st.battery >= MIN_BATTERY_TO_BID
+          );
+        })
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+      if (candidates.length === 0) continue;
+      const claimant = candidates[0];
+      const claimVersion = mission.version + 1;
+      const reason = `Owner ${mission.ownerId} (Group ${ownerGroup}) unreachable past lease T+${mission.leaseExpiresAt.toFixed(1)}s; Group ${otherGroup} provisional claim (v${claimVersion})`;
+
+      mission.provisionalClaims.push({
+        ownerId: claimant.id,
+        group: otherGroup,
+        version: claimVersion,
+        claimedAt: simTime,
+        reason,
+      });
+      claimant.acceptAward(mission.id);
+
+      recordMessage({
+        time: simTime,
+        type: 'PROVISIONAL_CLAIM',
+        from: claimant.id,
+        to: 'ALL',
+        taskId: mission.id,
+        version: claimVersion,
+        reason,
+      });
+      recordMessage({
+        time: simTime,
+        type: 'CONFLICT',
+        from: claimant.id,
+        to: 'ALL',
+        taskId: mission.id,
+        reason: `Dual ownership on ${mission.id}: ${mission.ownerId} (v${mission.version}) and ${claimant.id} (v${claimVersion})`,
+      });
+    }
+  }
+
+  function resolveConflicts(simTime) {
+    for (const mission of missions) {
+      if (mission.provisionalClaims.length === 0) continue;
+
+      const originalOwner = agents.get(mission.ownerId);
+      const originalState = originalOwner?.getOwnState();
+      const originalHealthy =
+        originalState &&
+        originalState.status === 'Nominal' &&
+        originalState.fuel >= MIN_FUEL_TO_BID &&
+        originalState.battery >= MIN_BATTERY_TO_BID;
+
+      const contenders = [
+        { ownerId: mission.ownerId, version: mission.version, isOriginal: true },
+        ...mission.provisionalClaims.map((c) => ({
+          ownerId: c.ownerId,
+          version: c.version,
+          isOriginal: false,
+        })),
+      ];
+
+      let winner;
+      let rule;
+      if (originalHealthy) {
+        winner = contenders[0];
+        rule = `original healthy owner ${winner.ownerId} kept ${mission.id}`;
+      } else {
+        contenders.sort((a, b) => {
+          if (b.version !== a.version) return b.version - a.version;
+          return a.ownerId.localeCompare(b.ownerId);
+        });
+        winner = contenders[0];
+        rule = `highest version v${winner.version}, tie-break lowest ID → ${winner.ownerId}`;
+      }
+
+      const maxVersion = Math.max(...contenders.map((c) => c.version));
+      mission.previousOwnerId =
+        mission.ownerId !== winner.ownerId ? mission.ownerId : mission.previousOwnerId;
+      mission.ownerId = winner.ownerId;
+      mission.version = maxVersion + 1;
+      mission.leaseExpiresAt = simTime + leaseDurationSeconds;
+      mission.provisionalClaims = [];
+
+      reconcileMissions();
+
+      recordMessage({
+        time: simTime,
+        type: 'RECONCILED',
+        from: winner.ownerId,
+        to: 'ALL',
+        taskId: mission.id,
+        version: mission.version,
+        reason: `Resolved ${mission.id} (${rule}; now v${mission.version})`,
+      });
+    }
+  }
+
+  function disconnect(simTime = lastSimTime) {
+    if (messageBus.isPartitioned()) return getState();
+    messageBus.setPartitioned(true);
+    // Mark current leases relative to disconnect so expiry is predictable.
+    for (const mission of missions) {
+      mission.leaseExpiresAt = simTime + leaseDurationSeconds;
+    }
+    recordMessage({
+      time: simTime,
+      type: 'PARTITION',
+      from: 'BUS',
+      to: 'ALL',
+      reason: 'Communication link lost — split into Group A (SAT-01–06) and Group B (SAT-07–12)',
+    });
+    return getState();
+  }
+
+  function reconnect(simTime = lastSimTime) {
+    if (!messageBus.isPartitioned()) return getState();
+    messageBus.setPartitioned(false);
+    recordMessage({
+      time: simTime,
+      type: 'RECONNECT',
+      from: 'BUS',
+      to: 'ALL',
+      reason: 'Communication link restored — reconciling mission ownership',
+    });
+    resolveConflicts(simTime);
+    lastHeartbeatAt = -Infinity;
+    broadcastHeartbeats(simTime);
+    return getState();
+  }
+
+  function runAvoidanceValidation(satelliteId, incidentId, simTime, snapshot) {
+    const satState = snapshot.satellites.find((s) => s.id === satelliteId);
+    const currentFuel = satState ? satState.fuel : undefined;
+    const candidates = proposeFn(satelliteId);
+    const evaluations = [];
+
+    for (const candidate of candidates) {
+      recordMessage({
+        time: simTime,
+        incidentId,
+        type: 'PROPOSE',
+        from: satelliteId,
+        to: 'VALIDATOR',
+        manoeuvreId: candidate.id,
+        reason: `${candidate.id} ${candidate.label} (fuel cost ${candidate.fuelCost}%, simplified simulated)`,
+      });
+
+      const agent = agents.get(satelliteId);
+      const verdict = validateManoeuvre(satelliteId, candidate, simTime, {
+        orbitOverrides,
+        currentFuel,
+        partitioned: messageBus.isPartitioned(),
+        peerKnowledge: agent ? agent.getPeerKnowledge() : null,
+      });
+      evaluations.push({ candidate, verdict });
+
+      recordMessage({
+        time: simTime,
+        incidentId,
+        type: verdict.approved ? 'APPROVED' : 'REJECTED',
+        from: 'VALIDATOR',
+        to: satelliteId,
+        manoeuvreId: candidate.id,
+        reason: `${candidate.id} ${verdict.reason}`,
+      });
+    }
+
+    const approvedList = evaluations
+      .filter((entry) => entry.verdict.approved)
+      .sort((a, b) => a.candidate.fuelCost - b.candidate.fuelCost);
+
+    if (approvedList.length === 0) {
+      manoeuvreResult = {
+        incidentId,
+        satelliteId,
+        status: 'NO_SAFE_MANOEUVRE',
+        selected: null,
+        fuelDeducted: 0,
+        threatCleared: false,
+        evaluations,
+        reason: 'No safe manoeuvre — orbit unchanged',
+      };
+      recordMessage({
+        time: simTime,
+        incidentId,
+        type: 'NO_SAFE_MANOEUVRE',
+        from: 'VALIDATOR',
+        to: 'ALL',
+        reason: manoeuvreResult.reason,
+      });
+      return;
+    }
+
+    const { candidate: chosen, verdict: chosenVerdict } = approvedList[0];
+    orbitOverrides = { ...orbitOverrides, [satelliteId]: chosen.delta };
+    fuelDeductions = {
+      ...fuelDeductions,
+      [satelliteId]: (fuelDeductions[satelliteId] ?? 0) + chosen.fuelCost,
+    };
+
+    recordMessage({
+      time: simTime,
+      incidentId,
+      type: 'APPLIED',
+      from: satelliteId,
+      to: 'ALL',
+      manoeuvreId: chosen.id,
+      reason: `Applied ${chosen.id} ${chosen.label}; fuel deducted ${chosen.fuelCost}% (simplified simulated)`,
+    });
+
+    const postAlerts = detectConjunctions(simTime, { orbitOverrides });
+    const threatCleared = !postAlerts.some((a) => a.satelliteId === satelliteId);
+
+    manoeuvreResult = {
+      incidentId,
+      satelliteId,
+      status: 'APPLIED',
+      selected: chosen,
+      verdict: chosenVerdict,
+      fuelDeducted: chosen.fuelCost,
+      threatCleared,
+      evaluations,
+      reason: threatCleared
+        ? `Threat cleared after ${chosen.id} (min ${chosenVerdict.minDistance.toFixed(3)} u)`
+        : `Threat remains after ${chosen.id}`,
+    };
+
+    recordMessage({
+      time: simTime,
+      incidentId,
+      type: threatCleared ? 'THREAT_CLEARED' : 'NO_SAFE_MANOEUVRE',
+      from: 'VALIDATOR',
+      to: 'ALL',
+      manoeuvreId: chosen.id,
+      reason: manoeuvreResult.reason,
+    });
+  }
+
+  function closeNegotiation(simTime, snapshot) {
     if (!activeNegotiation) return;
     const neg = activeNegotiation;
     const initiator = agents.get(neg.initiatorId);
@@ -222,7 +549,11 @@ export function createAgentCoordinator(options = {}) {
       if (mission) {
         mission.ownerId = winner.from;
         mission.previousOwnerId = neg.initiatorId;
+        mission.version += 1;
+        mission.leaseExpiresAt = simTime + leaseDurationSeconds;
       }
+
+      reconcileMissions();
 
       recordMessage({
         time: simTime,
@@ -233,6 +564,11 @@ export function createAgentCoordinator(options = {}) {
         taskId: neg.taskId,
         reason: `Accepted ${neg.taskId} (${neg.taskName}, ${neg.priority} priority)`,
       });
+
+      // After handover award, initiator proposes candidate avoidance manoeuvres for validation.
+      if (snapshot) {
+        runAvoidanceValidation(neg.initiatorId, neg.incidentId, simTime, snapshot);
+      }
     }
 
     lastNegotiation = {
@@ -253,6 +589,10 @@ export function createAgentCoordinator(options = {}) {
     }
 
     const simTime = snapshot.simTime;
+    lastSimTime = simTime;
+
+    broadcastHeartbeats(simTime);
+    evaluateProvisionalClaims(simTime);
 
     // Trigger at most one negotiation per incident when SAT-07 is threatened
     if (!activeNegotiation) {
@@ -373,17 +713,30 @@ export function createAgentCoordinator(options = {}) {
             pendingReplies.splice(i, 1);
           }
         }
-        closeNegotiation(simTime);
+        closeNegotiation(simTime, snapshot);
       }
     }
 
     return getState();
   }
 
+  function getSimOverrides() {
+    return {
+      orbitOverrides: { ...orbitOverrides },
+      fuelDeductions: { ...fuelDeductions },
+    };
+  }
+
   function getState() {
     return {
-      missions: missions.map((m) => ({ ...m })),
+      partitioned: messageBus.isPartitioned(),
+      missions: missions.map((m) => ({
+        ...m,
+        provisionalClaims: m.provisionalClaims.map((c) => ({ ...c })),
+      })),
       messages: messageLog.slice(),
+      manoeuvre: manoeuvreResult ? { ...manoeuvreResult } : null,
+      simOverrides: getSimOverrides(),
       negotiation: activeNegotiation
         ? { ...activeNegotiation, bids: activeNegotiation.bids.slice(), rejections: activeNegotiation.rejections.slice() }
         : lastNegotiation
@@ -393,12 +746,18 @@ export function createAgentCoordinator(options = {}) {
   }
 
   function reset() {
+    messageBus.reset();
     missions = cloneMissions(missionDefs);
     messageLog.length = 0;
     handledIncidents.clear();
     pendingReplies.length = 0;
+    orbitOverrides = {};
+    fuelDeductions = {};
+    manoeuvreResult = null;
     activeNegotiation = null;
     lastNegotiation = null;
+    lastHeartbeatAt = -Infinity;
+    lastSimTime = 0;
     seq = 0;
 
     for (const [id, agent] of agents.entries()) {
@@ -408,5 +767,15 @@ export function createAgentCoordinator(options = {}) {
     return getState();
   }
 
-  return { step, getState, reset, agents };
+  return {
+    step,
+    getState,
+    getSimOverrides,
+    disconnect,
+    reconnect,
+    isPartitioned: () => messageBus.isPartitioned(),
+    reset,
+    agents,
+    messageBus,
+  };
 }

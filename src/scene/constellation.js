@@ -6,6 +6,7 @@ import {
   SATELLITE_CONFIGS,
   computeOrbitPoint,
 } from '../sim/simulation.js';
+import { getCommunicationLinks } from '../sim/messageBus.js';
 
 export { EARTH_RADIUS };
 
@@ -19,6 +20,10 @@ const SAT_COLOR_ALERT = 0xd9903d;
 
 const DEBRIS_COLOR_DEFAULT = 0x8a95a3;
 const DEBRIS_COLOR_ALERT = 0xe09640;
+
+const LINK_COLOR_CONNECTED = 0x456b91;
+const LINK_COLOR_GROUP_A = 0x5c94c7;
+const LINK_COLOR_GROUP_B = 0xa88255;
 
 function buildOrbitLine(radius, inclinationDeg, raanDeg, color, opacity) {
   const inclinationRad = THREE.MathUtils.degToRad(inclinationDeg);
@@ -140,6 +145,24 @@ export function createConstellation() {
     debrisMap.set(cfg.id, { marker, material });
   });
 
+  // Dynamic communication link segments (connected vs Group A / Group B partition)
+  const satIds = SATELLITE_CONFIGS.map((c) => c.id);
+  const maxLinks = 24;
+  const linkPositions = new Float32Array(maxLinks * 6);
+  const linkColors = new Float32Array(maxLinks * 6);
+  const linkGeometry = new THREE.BufferGeometry();
+  linkGeometry.setAttribute('position', new THREE.BufferAttribute(linkPositions, 3));
+  linkGeometry.setAttribute('color', new THREE.BufferAttribute(linkColors, 3));
+  const linkMaterial = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.38,
+  });
+  const linkLines = new THREE.LineSegments(linkGeometry, linkMaterial);
+  group.add(linkLines);
+
+  const tmpColor = new THREE.Color();
+
   let activeId = null;
 
   function setSelected(id) {
@@ -147,7 +170,7 @@ export function createConstellation() {
     selectionRing.visible = activeId !== null;
   }
 
-  function applySnapshot(snapshot, camera) {
+  function applySnapshot(snapshot, camera, partitioned = false) {
     let activePlaneIndex = -1;
     let firstAlertSat = null;
     let firstAlertDeb = null;
@@ -223,6 +246,32 @@ export function createConstellation() {
     } else {
       debAlertRing.visible = false;
     }
+
+    // Update visible communication links
+    const links = getCommunicationLinks(satIds, partitioned);
+    const posAttr = linkGeometry.getAttribute('position');
+    const colAttr = linkGeometry.getAttribute('color');
+    const count = Math.min(links.length, maxLinks);
+    for (let i = 0; i < count; i++) {
+      const link = links[i];
+      const a = satellites.get(link.from);
+      const b = satellites.get(link.to);
+      if (!a || !b) continue;
+      posAttr.setXYZ(i * 2, a.anchor.position.x, a.anchor.position.y, a.anchor.position.z);
+      posAttr.setXYZ(i * 2 + 1, b.anchor.position.x, b.anchor.position.y, b.anchor.position.z);
+
+      const hex = !partitioned
+        ? LINK_COLOR_CONNECTED
+        : link.group === 'A'
+          ? LINK_COLOR_GROUP_A
+          : LINK_COLOR_GROUP_B;
+      tmpColor.setHex(hex);
+      colAttr.setXYZ(i * 2, tmpColor.r, tmpColor.g, tmpColor.b);
+      colAttr.setXYZ(i * 2 + 1, tmpColor.r, tmpColor.g, tmpColor.b);
+    }
+    linkGeometry.setDrawRange(0, count * 2);
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
   }
 
   function dispose() {
@@ -233,6 +282,8 @@ export function createConstellation() {
     ringGeometry.dispose();
     selectionRingMaterial.dispose();
     alertRingMaterial.dispose();
+    linkGeometry.dispose();
+    linkMaterial.dispose();
     orbitLines.forEach((line) => {
       line.geometry.dispose();
       line.material.dispose();

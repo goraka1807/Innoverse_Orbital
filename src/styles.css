@@ -155,6 +155,12 @@ body,
   border-color: var(--text-muted);
 }
 
+.ctrl-btn-alert {
+  color: var(--alert);
+  border-color: var(--alert-border);
+  background: var(--alert-bg);
+}
+
 .alert-banner {
   position: fixed;
   top: max(4.2rem, calc(env(safe-area-inset-top) + 3.4rem));
@@ -392,6 +398,10 @@ body,
   color: var(--accent);
 }
 
+.owner-conflict {
+  color: var(--alert);
+}
+
 .message-log {
   list-style: none;
   margin: 0.45rem 0 0;
@@ -434,17 +444,28 @@ body,
   color: var(--text-secondary);
 }
 
-.type-announce {
+.type-announce,
+.type-propose,
+.type-partition,
+.type-provisional_claim,
+.type-conflict {
   color: var(--alert);
 }
 
 .type-award,
-.type-confirm {
+.type-confirm,
+.type-approved,
+.type-applied,
+.type-threat_cleared,
+.type-reconnect,
+.type-reconciled {
   color: var(--accent);
 }
 
 .type-reject,
-.type-no_bidder {
+.type-rejected,
+.type-no_bidder,
+.type-no_safe_manoeuvre {
   color: #c28068;
 }
 

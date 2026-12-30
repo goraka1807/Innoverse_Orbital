@@ -159,14 +159,41 @@ function clampPercent(value) {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
+export function applyOrbitOverride(cfg, override) {
+  if (!override) return cfg;
+  return {
+    ...cfg,
+    radius: cfg.radius + (override.radiusDelta ?? 0),
+    initialPhase: cfg.initialPhase + (override.phaseDelta ?? 0),
+    speed: cfg.speed + (override.speedDelta ?? 0),
+    inclinationDeg: cfg.inclinationDeg + (override.inclinationDeltaDeg ?? 0),
+    raanDeg: cfg.raanDeg + (override.raanDeltaDeg ?? 0),
+  };
+}
+
+export function getEffectiveSatelliteConfigs(orbitOverrides = null) {
+  if (!orbitOverrides) return SATELLITE_CONFIGS;
+  return SATELLITE_CONFIGS.map((cfg) => {
+    const override =
+      orbitOverrides instanceof Map ? orbitOverrides.get(cfg.id) : orbitOverrides[cfg.id];
+    return override ? applyOrbitOverride(cfg, override) : cfg;
+  });
+}
+
+function getFuelDeduction(fuelDeductions, id) {
+  if (!fuelDeductions) return 0;
+  return fuelDeductions instanceof Map ? fuelDeductions.get(id) ?? 0 : fuelDeductions[id] ?? 0;
+}
+
 export function detectConjunctions(simTime, options = {}) {
   const threshold = options.threshold ?? THREAT_DISTANCE_THRESHOLD;
   const lookAheadSeconds = options.lookAheadSeconds ?? LOOK_AHEAD_SECONDS;
   const stepSeconds = options.stepSeconds ?? LOOK_AHEAD_STEP_SECONDS;
+  const satelliteConfigs = getEffectiveSatelliteConfigs(options.orbitOverrides);
 
   const alerts = [];
 
-  for (const sat of SATELLITE_CONFIGS) {
+  for (const sat of satelliteConfigs) {
     for (const deb of DEBRIS_CONFIGS) {
       let minDistance = Infinity;
       let tcaOffset = 0;
@@ -204,12 +231,13 @@ export function getSimulationSnapshot(simTime, options = {}) {
   const alerts = detectConjunctions(simTime, options);
   const threatenedSatIds = new Set(alerts.map((a) => a.satelliteId));
   const threatenedDebIds = new Set(alerts.map((a) => a.debrisId));
+  const satelliteConfigs = getEffectiveSatelliteConfigs(options.orbitOverrides);
 
-  const satellites = SATELLITE_CONFIGS.map((cfg) => {
+  const satellites = satelliteConfigs.map((cfg) => {
     const { position, velocity } = getBodyKinematics(cfg, simTime);
     // Gentle deterministic battery cycle representing simulated sun/eclipse oscillation.
     const battery = clampPercent(cfg.baseBattery + Math.sin(simTime * 0.12 + cfg.initialPhase) * 6);
-    const fuel = clampPercent(cfg.baseFuel);
+    const fuel = clampPercent(cfg.baseFuel - getFuelDeduction(options.fuelDeductions, cfg.id));
     return {
       id: cfg.id,
       planeIndex: cfg.planeIndex,

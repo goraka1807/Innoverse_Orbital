@@ -9,12 +9,16 @@ export default function OrbitalScene({
   selectedId,
   isPlaying,
   resetToken,
+  simOverrides,
+  partitioned,
   onSelect,
   onSnapshot,
 }) {
   const containerRef = useRef(null);
   const constellationRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
+  const simOverridesRef = useRef(simOverrides);
+  const partitionedRef = useRef(Boolean(partitioned));
   const simTimeRef = useRef(0);
   const lastUiSyncRef = useRef(-Infinity);
   const onSelectRef = useRef(onSelect);
@@ -31,6 +35,14 @@ export default function OrbitalScene({
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
+
+  useEffect(() => {
+    simOverridesRef.current = simOverrides;
+  }, [simOverrides]);
+
+  useEffect(() => {
+    partitionedRef.current = Boolean(partitioned);
+  }, [partitioned]);
 
   useEffect(() => {
     constellationRef.current?.setSelected(selectedId);
@@ -204,10 +216,10 @@ export default function OrbitalScene({
       }
 
       const simTime = simTimeRef.current;
-      const snapshot = getSimulationSnapshot(simTime);
+      const snapshot = getSimulationSnapshot(simTime, simOverridesRef.current);
 
       earth.rotation.y = simTime * 0.035;
-      constellation.applySnapshot(snapshot, camera);
+      constellation.applySnapshot(snapshot, camera, partitionedRef.current);
 
       // Sync React HUD at ~10 Hz
       if (now - lastUiSyncRef.current >= 100) {

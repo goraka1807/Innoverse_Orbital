@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import OrbitalScene from './components/OrbitalScene.jsx';
 import { getSimulationSnapshot } from './sim/simulation.js';
 import { createAgentCoordinator } from './sim/agents.js';
+import { getSatelliteGroup } from './sim/messageBus.js';
 
 function formatVec(vec) {
   return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
@@ -30,8 +31,14 @@ export default function App() {
   );
 
   const handleSnapshot = useCallback((nextSnapshot) => {
-    setSnapshot(nextSnapshot);
     const nextAgentState = coordinatorRef.current.step(nextSnapshot);
+    const overrides = nextAgentState.simOverrides;
+    const syncedSnapshot =
+      Object.keys(overrides.orbitOverrides).length > 0 ||
+      Object.keys(overrides.fuelDeductions).length > 0
+        ? getSimulationSnapshot(nextSnapshot.simTime, overrides)
+        : nextSnapshot;
+    setSnapshot(syncedSnapshot);
     setAgentState(nextAgentState);
   }, []);
 
@@ -42,6 +49,13 @@ export default function App() {
     setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
   }, []);
+
+  const handleTogglePartition = useCallback(() => {
+    const nextState = coordinatorRef.current.isPartitioned()
+      ? coordinatorRef.current.reconnect(snapshot.simTime)
+      : coordinatorRef.current.disconnect(snapshot.simTime);
+    setAgentState(nextState);
+  }, [snapshot.simTime]);
 
   const selectedSatellite = useMemo(
     () => snapshot.satellites.find((sat) => sat.id === selectedId) ?? null,
@@ -58,6 +72,7 @@ export default function App() {
 
   const primaryAlert = snapshot.alerts[0] ?? null;
   const negotiation = agentState.negotiation;
+  const manoeuvre = agentState.manoeuvre;
 
   return (
     <div className="app">
@@ -65,6 +80,8 @@ export default function App() {
         selectedId={selectedId}
         isPlaying={isPlaying}
         resetToken={resetToken}
+        simOverrides={agentState.simOverrides}
+        partitioned={agentState.partitioned}
         onSelect={setSelectedId}
         onSnapshot={handleSnapshot}
       />
@@ -75,10 +92,12 @@ export default function App() {
             <h1 className="brand-title">ORBITAL</h1>
             <span className="sim-label">Simulated data</span>
           </div>
-          <p className="hud-meta">12 satellites · 6 debris · 3 planes</p>
+          <p className="hud-meta">
+            12 satellites · 6 debris · {agentState.partitioned ? 'Partition A | B' : 'Links connected'}
+          </p>
         </div>
 
-        <div className="sim-controls" role="group" aria-label="Simulation clock controls">
+        <div className="sim-controls" role="group" aria-label="Simulation controls">
           <span className="sim-clock" aria-label="Simulation clock">
             {formatClock(snapshot.simTime)}
           </span>
@@ -88,6 +107,13 @@ export default function App() {
             onClick={() => setIsPlaying((playing) => !playing)}
           >
             {isPlaying ? 'Pause' : 'Play'}
+          </button>
+          <button
+            type="button"
+            className={`ctrl-btn ${agentState.partitioned ? 'ctrl-btn-alert' : ''}`}
+            onClick={handleTogglePartition}
+          >
+            {agentState.partitioned ? 'Reconnect' : 'Disconnect'}
           </button>
           <button type="button" className="ctrl-btn" onClick={handleReset}>
             Reset
@@ -137,17 +163,23 @@ export default function App() {
         {isLogOpen && (
           <>
             <ul className="mission-list" aria-label="Observation missions">
-              {agentState.missions.map((mission) => (
-                <li key={mission.id} className="mission-item">
-                  <span className="mission-id">{mission.id}</span>
-                  <span className="mission-prio">{mission.priority}</span>
-                  <span className="mission-owner">
-                    {mission.previousOwnerId
-                      ? `${mission.previousOwnerId} → ${mission.ownerId}`
-                      : mission.ownerId}
-                  </span>
-                </li>
-              ))}
+              {agentState.missions.map((mission) => {
+                const hasConflict = mission.provisionalClaims?.length > 0;
+                const claimOwners = mission.provisionalClaims?.map((c) => c.ownerId) ?? [];
+                return (
+                  <li key={mission.id} className="mission-item">
+                    <span className="mission-id">{mission.id}</span>
+                    <span className="mission-prio">v{mission.version}</span>
+                    <span className={`mission-owner ${hasConflict ? 'owner-conflict' : ''}`}>
+                      {hasConflict
+                        ? `${mission.ownerId} + ${claimOwners.join(', ')}`
+                        : mission.previousOwnerId
+                          ? `${mission.previousOwnerId} → ${mission.ownerId}`
+                          : mission.ownerId}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
 
             <ol className="message-log" aria-live="polite">
@@ -170,7 +202,16 @@ export default function App() {
                 ))
               )}
             </ol>
-            <p className="agent-sub">Contract Net · Simulated negotiation</p>
+            <p className="agent-sub">
+              Contract Net · Simplified simulated manoeuvres
+              {manoeuvre
+                ? ` · ${
+                    manoeuvre.status === 'NO_SAFE_MANOEUVRE'
+                      ? 'No safe manoeuvre'
+                      : `${manoeuvre.selected?.id} ${manoeuvre.threatCleared ? 'cleared threat' : 'applied'}`
+                  }`
+                : ''}
+            </p>
           </>
         )}
       </aside>
@@ -204,7 +245,9 @@ export default function App() {
               </div>
               <div>
                 <dt>Plane</dt>
-                <dd>{selectedSatellite.planeName}</dd>
+                <dd>
+                  {selectedSatellite.planeName} · Grp {getSatelliteGroup(selectedSatellite.id)}
+                </dd>
               </div>
               <div>
                 <dt>Fuel</dt>
