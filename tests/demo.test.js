@@ -57,6 +57,8 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     agentState: postNeg,
   });
   assert.match(negCaption, /SAT-03/);
+  assert.ok(postNeg.negotiation.bids.length > 0, 'real peers should submit bids');
+  assert.ok(postNeg.negotiation.rejections.length > 0, 'ineligible peers should be rejected');
 
   const mnCaption = getDemoStepCaption('manoeuvres', {
     snapshot: postNegSnap,
@@ -64,9 +66,14 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
   });
   assert.match(mnCaption, /rejected/i);
   assert.match(mnCaption, /applied/i);
+  assert.ok(postNeg.manoeuvre.evaluations.some((e) => !e.verdict.approved));
+  assert.ok(postNeg.manoeuvre.evaluations.some((e) => e.verdict.approved));
+  assert.equal(postNeg.manoeuvre.status, 'APPLIED');
 
   // 5. Disconnect
   const discState = coordinator.disconnect(3.25);
+  assert.equal(discState.partitioned, true);
+  assert.ok(discState.messages.some((message) => message.type === 'PARTITION'));
   const discCaption = getDemoStepCaption('disconnect', {
     snapshot: postNegSnap,
     agentState: discState,
@@ -85,9 +92,13 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     agentState: conflictState,
   });
   assert.match(conflictCaption, /dual-owned/i);
+  assert.ok(conflictState.messages.some((message) => message.type === 'PROVISIONAL_CLAIM'));
+  assert.ok(conflictState.messages.some((message) => message.type === 'CONFLICT'));
 
   // 7. Reconnect & reconcile
   const reconState = coordinator.reconnect(3.25 + LEASE_DURATION_SECONDS + 1.0);
+  assert.equal(reconState.partitioned, false);
+  assert.ok(reconState.messages.some((message) => message.type === 'RECONCILED'));
   const reconCaption = getDemoStepCaption('reconnect', {
     snapshot: conflictSnap,
     agentState: reconState,
@@ -97,6 +108,7 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
   // 8. Ledger verify
   const ledgerStatus = await coordinator.ledger.verifyAll();
   assert.equal(ledgerStatus.valid, true);
+  assert.ok(ledgerStatus.results.reduce((count, result) => count + result.entryCount, 0) > 0);
   const ledgerCaption = getDemoStepCaption('ledger', {
     snapshot: conflictSnap,
     agentState: reconState,

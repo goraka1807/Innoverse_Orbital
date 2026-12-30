@@ -1,44 +1,51 @@
 # ORBITAL
 
-Simulated satellite constellation where rule-based agents detect close approaches, negotiate task handovers, validate avoidance manoeuvres, recover from communication partitions, retrieve synthetic procedures, and record signed audit chains. Built for the INNOVEXA 2027 hackathon.
+ORBITAL is a browser-based satellite constellation simulation. Its rule-based agents negotiate task handovers, a deterministic validator evaluates simulated manoeuvres, and a signed in-memory ledger records selected events.
 
 ## Setup
 
-```bash
+Install the project dependencies:
+
+```sh
 npm install
 ```
 
-Optional LLM explanation server (app works without it using retrieved procedure excerpts):
+No API key or explanation server is needed to run the simulation, use **Run demo**, or read locally retrieved procedure excerpts. To enable optional Gemini explanations, set `GEMINI_API_KEY` in a local `.env` file in the project root; the server reads that file and keeps the key server-side. Do not commit the key.
 
-```bash
-cp .env.example .env
-# Add GEMINI_API_KEY in .env (server-side only; .env is gitignored)
+## Run commands
+
+Start the frontend:
+
+```sh
+npm run dev
 ```
 
-## Run Commands
+Open the local URL printed by Vite. For optional Gemini explanations, start this in a second terminal:
 
-- Start frontend dev server: `npm run dev`
-- Start optional `/api/explain` server (in a second terminal): `npm run server`
-- Run unit and end-to-end tests: `npm test`
-- Production build: `npm run build`
-- Preview production build: `npm run preview`
+```sh
+npm run server
+```
+
+The Vite development server forwards `/api` requests to the local explain server on port 8787.
+
+Other project commands:
+
+```sh
+npm test       # run tests
+npm run build  # create a production build in dist/
+npm run preview # serve the production build locally
+```
 
 ## Architecture
 
-- `src/sim/simulation.js` — pure JS deterministic circular orbits, 12 satellites, 6 synthetic debris objects, scripted `SAT-07`/`DEB-01` close approach, and look-ahead distance-threshold screening.
-- `src/sim/agents.js` — per-satellite agents, Contract Net handover negotiation, heartbeats, leases, provisional claims, reconnect reconciliation, and manoeuvre coordination.
-- `src/sim/validator.js` — deterministic safety validator checking all debris, all peers (propagated from last-known orbits with age-growing margin during partitions), minimum fuel reserve, and orbit radius floor.
-- `src/sim/messageBus.js` — message bus supporting Group A / Group B network partitions.
-- `src/sim/knowledge.js` + `docs/knowledge/` — local BM25 keyword retrieval over `SYNTHETIC` mission procedures.
-- `src/sim/ledger.js` — Web Crypto (`ECDSA P-256`, `SHA-256`) per-actor hash-chained audit ledger with verification and tamper-copy demo.
-- `server/explainServer.js` — built-in Node HTTP server exposing `POST /api/explain` with citation validation and excerpt fallback.
-- `src/scene/` + `src/components/OrbitalScene.jsx` + `src/App.jsx` — React + Vite + Three.js mission-control UI with procedural asset-free Earth and guided **Run demo** mode.
+- `src/sim/` contains the deterministic orbit calculations, agent negotiation, manoeuvre validation, partition/reconnect handling, local procedure retrieval, ledger, and demo sequence.
+- `src/App.jsx` and `src/components/OrbitalScene.jsx` provide the React interface and Three.js scene; Vite serves and builds the frontend.
+- `server/explainServer.js` is an optional built-in Node HTTP server for Gemini explanations. It validates citations and returns a fallback when explanations are unavailable.
 
 ## Limitations
 
-- **Simulated data:** all positions, telemetry, debris, alerts, and procedures are synthetic.
-- **Simplified orbits:** circular, non-perturbed trajectories in scene units; no real orbital mechanics or collision probabilities (distance thresholds only).
-- **Rule-based agents:** deterministic Contract Net scoring and validation; no autonomous ML/LLM decision-making.
-- **Demo keys:** ECDSA P-256 keys are generated in memory per session and never persisted.
-- **Not a blockchain:** the audit ledger is a local signed hash-chain demonstration, not a distributed network.
-- **Web Crypto requirement:** signature verification requires HTTPS or `localhost`.
+- **Simulated data:** satellites, debris, telemetry, alerts, and procedure content are illustrative, not live mission data.
+- **Simplified orbits:** trajectories are deterministic circular paths in scene units; the distance-threshold check is not real orbital mechanics or collision probability analysis.
+- **Rule-based agents:** negotiation and manoeuvre choices use fixed code rules, not autonomous ML or LLM decisions.
+- **Demo keys:** ledger signing keys are generated in memory and are not persisted.
+- **Not a blockchain:** the ledger is a local in-memory signed hash chain, not a distributed network.

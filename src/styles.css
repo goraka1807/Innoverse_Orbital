@@ -195,6 +195,81 @@ body,
   color: var(--text-primary);
 }
 
+.demo-run-btn {
+  color: var(--accent);
+  border-color: #29435c;
+}
+
+.demo-panel {
+  position: fixed;
+  left: 50%;
+  top: max(8.5rem, calc(env(safe-area-inset-top) + 7.5rem));
+  bottom: auto;
+  z-index: 13;
+  width: min(35rem, calc(100vw - 2rem));
+  transform: translateX(-50%);
+  padding: 0.6rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  border-radius: 2px;
+  pointer-events: auto;
+}
+
+.demo-heading,
+.demo-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.demo-heading {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
+.demo-step-count {
+  color: var(--text-muted);
+  font-size: 0.6rem;
+  letter-spacing: 0.07em;
+}
+
+.demo-heading strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.demo-caption {
+  margin: 0.35rem 0;
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.demo-progress {
+  height: 2px;
+  margin-bottom: 0.45rem;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.demo-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+.demo-controls {
+  justify-content: flex-end;
+}
+
+@media (max-width: 820px) {
+  .sim-controls {
+    flex-wrap: wrap;
+  }
+}
+
 .hud-bottom {
   bottom: 0;
   padding-bottom: max(1rem, env(safe-area-inset-bottom));
@@ -666,8 +741,12 @@ body,
   }
 
   .alert-banner {
-    top: max(6.4rem, calc(env(safe-area-inset-top) + 5.6rem));
+    top: max(7.5rem, calc(env(safe-area-inset-top) + 6.5rem));
     right: max(1rem, env(safe-area-inset-right));
+  }
+
+  .demo-panel {
+    top: max(12.5rem, calc(env(safe-area-inset-top) + 11.5rem));
   }
 
   .sat-readout {
@@ -693,5 +772,23 @@ body,
 
   .hud-hint {
     font-size: 0.7rem;
+  }
+}
+
+@media (max-width: 400px) {
+  .sim-controls {
+    gap: 0.2rem;
+    padding-inline: 0.35rem;
+  }
+
+  .sim-controls .ctrl-btn {
+    padding-inline: 0.32rem;
+    font-size: 0.62rem;
+    letter-spacing: 0.03em;
+  }
+
+  .sim-clock {
+    margin-right: 0;
+    font-size: 0.68rem;
   }
 }

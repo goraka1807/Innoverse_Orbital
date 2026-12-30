@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import OrbitalScene from './components/OrbitalScene.jsx';
 import { getSimulationSnapshot } from './sim/simulation.js';
 import { createAgentCoordinator } from './sim/agents.js';
 import { getSatelliteGroup } from './sim/messageBus.js';
 import { findProcedureForMessage } from './sim/knowledge.js';
 import { isWebCryptoAvailable, tamperCopy } from './sim/ledger.js';
+import { DEMO_STEPS, getDemoStepCaption } from './sim/demo.js';
 
 function formatVec(vec) {
   return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
@@ -27,8 +28,11 @@ export default function App() {
   const [panelTab, setPanelTab] = useState('log');
   const [ledgerStatus, setLedgerStatus] = useState(null);
   const [tamperedEntry, setTamperedEntry] = useState(null);
+  const [demoIndex, setDemoIndex] = useState(null);
+  const [demoStepStartedAt, setDemoStepStartedAt] = useState(0);
 
   const coordinatorRef = useRef(null);
+  const appliedDemoStepRef = useRef(null);
   if (!coordinatorRef.current) {
     coordinatorRef.current = createAgentCoordinator();
   }
@@ -37,6 +41,14 @@ export default function App() {
   const [agentState, setAgentState] = useState(() =>
     coordinatorRef.current.step(getSimulationSnapshot(0))
   );
+
+  useEffect(() => {
+    const closePanelOnMobile = () => {
+      if (window.innerWidth <= 640) setIsLogOpen(false);
+    };
+    window.addEventListener('resize', closePanelOnMobile);
+    return () => window.removeEventListener('resize', closePanelOnMobile);
+  }, []);
 
   const handleSnapshot = useCallback((nextSnapshot) => {
     const nextAgentState = coordinatorRef.current.step(nextSnapshot);
@@ -53,6 +65,8 @@ export default function App() {
   const handleReset = useCallback(() => {
     const initialSnapshot = getSimulationSnapshot(0);
     coordinatorRef.current.reset();
+    setDemoIndex(null);
+    setDemoStepStartedAt(0);
     setSelectedProcedure(null);
     setExplainCache({});
     setExplainLoadingId(null);
@@ -62,6 +76,18 @@ export default function App() {
     setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
   }, []);
+
+  const handleStartDemo = useCallback(() => {
+    handleReset();
+    appliedDemoStepRef.current = null;
+    if (window.innerWidth > 640) {
+      setPanelTab('log');
+      setIsLogOpen(true);
+    }
+    setIsPlaying(true);
+    setDemoStepStartedAt(0);
+    setDemoIndex(0);
+  }, [handleReset]);
 
   const handleVerifyLedger = useCallback(async () => {
     setTamperedEntry(null);
@@ -155,6 +181,70 @@ export default function App() {
     setAgentState(nextState);
   }, [snapshot.simTime]);
 
+  useEffect(() => {
+    if (demoIndex === null) {
+      appliedDemoStepRef.current = null;
+      return;
+    }
+    if (appliedDemoStepRef.current === demoIndex) return;
+    appliedDemoStepRef.current = demoIndex;
+
+    const step = DEMO_STEPS[demoIndex];
+    if (!step) {
+      setDemoIndex(null);
+      return;
+    }
+
+    if (step.action === 'focus_alert') {
+      const satelliteId = snapshot.alerts[0]?.satelliteId ?? agentState.manoeuvre?.satelliteId;
+      if (satelliteId) setSelectedId(satelliteId);
+    }
+    if (step.action === 'open_log') {
+      if (window.innerWidth > 640) {
+        setPanelTab('log');
+        setIsLogOpen(true);
+      }
+    }
+    if (step.action === 'disconnect') {
+      setAgentState(coordinatorRef.current.disconnect(snapshot.simTime));
+    }
+    if (step.action === 'reconnect') {
+      setAgentState(coordinatorRef.current.reconnect(snapshot.simTime));
+    }
+    if (step.action === 'verify_ledger') {
+      if (window.innerWidth > 640) {
+        setPanelTab('ledger');
+        setIsLogOpen(true);
+      }
+      void handleVerifyLedger();
+    }
+  }, [demoIndex, snapshot, agentState, handleVerifyLedger]);
+
+  useEffect(() => {
+    if (demoIndex === null || !isPlaying) return;
+    const step = DEMO_STEPS[demoIndex];
+    if (!step || snapshot.simTime - demoStepStartedAt < step.durationSeconds) return;
+
+    const nextIndex = demoIndex + 1;
+    if (nextIndex >= DEMO_STEPS.length) {
+      setDemoIndex(null);
+      return;
+    }
+    setDemoStepStartedAt(demoStepStartedAt + step.durationSeconds);
+    setDemoIndex(nextIndex);
+  }, [demoIndex, demoStepStartedAt, isPlaying, snapshot.simTime]);
+
+  const handleSkipDemoStep = useCallback(() => {
+    if (demoIndex === null) return;
+    const nextIndex = demoIndex + 1;
+    if (nextIndex >= DEMO_STEPS.length) {
+      setDemoIndex(null);
+      return;
+    }
+    setDemoStepStartedAt(snapshot.simTime);
+    setDemoIndex(nextIndex);
+  }, [demoIndex, snapshot.simTime]);
+
   const selectedSatellite = useMemo(
     () => snapshot.satellites.find((sat) => sat.id === selectedId) ?? null,
     [snapshot.satellites, selectedId]
@@ -173,6 +263,13 @@ export default function App() {
   const manoeuvre = agentState.manoeuvre;
   const ledgerEntries = coordinatorRef.current.ledger.getMergedView();
   const cryptoAvailable = isWebCryptoAvailable();
+  const activeDemoStep = demoIndex === null ? null : DEMO_STEPS[demoIndex];
+  const demoElapsed = activeDemoStep
+    ? Math.max(0, snapshot.simTime - demoStepStartedAt)
+    : 0;
+  const demoProgress = activeDemoStep
+    ? Math.min(100, (demoElapsed / activeDemoStep.durationSeconds) * 100)
+    : 0;
 
   return (
     <div className="app">
@@ -218,8 +315,43 @@ export default function App() {
           <button type="button" className="ctrl-btn" onClick={handleReset}>
             Reset
           </button>
+          <button type="button" className="ctrl-btn demo-run-btn" onClick={handleStartDemo}>
+            Run demo
+          </button>
         </div>
       </header>
+
+      {activeDemoStep && (
+        <section className="demo-panel" aria-label="Guided demo" aria-live="polite">
+          <div className="demo-heading">
+            <span className="demo-step-count">
+              STEP {demoIndex + 1} / {DEMO_STEPS.length}
+            </span>
+            <strong>{activeDemoStep.label}</strong>
+          </div>
+          <p className="demo-caption">
+            {getDemoStepCaption(activeDemoStep.id, { snapshot, agentState, ledgerStatus })}
+          </p>
+          <div className="demo-progress" aria-hidden="true">
+            <span style={{ width: `${demoProgress}%` }} />
+          </div>
+          <div className="demo-controls" role="group" aria-label="Demo playback controls">
+            <button
+              type="button"
+              className="ctrl-btn"
+              onClick={() => setIsPlaying((playing) => !playing)}
+            >
+              {isPlaying ? 'Pause' : 'Resume'}
+            </button>
+            <button type="button" className="ctrl-btn" onClick={handleSkipDemoStep}>
+              Skip
+            </button>
+            <button type="button" className="ctrl-btn" onClick={handleStartDemo}>
+              Reset demo
+            </button>
+          </div>
+        </section>
+      )}
 
       {primaryAlert && (
         <button
