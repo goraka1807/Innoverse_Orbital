@@ -117,13 +117,8 @@ test('validator approves safe manoeuvre after a 30s partition using age-grown ma
   assert.ok(!tightVerdict.stale, 'should fail clearance margin, not stale-data rejection');
   assert.match(tightVerdict.reason, /margin for/i);
 
-  const safeMn = {
-    id: 'MN-SAFE',
-    satelliteId: 'SAT-07',
-    label: 'Altitude lower (-0.40 u)',
-    delta: { radiusDelta: -0.4 },
-    fuelCost: 12,
-  };
+  const safeMn = proposeAvoidanceManoeuvres('SAT-07').find((c) => c.id === 'MN-04');
+  assert.ok(safeMn, 'expected MN-04 (-0.40 u) to be a real candidate manoeuvre');
   const safeVerdict = validateManoeuvre('SAT-07', safeMn, partitionTime, {
     partitioned: true,
     peerKnowledge,

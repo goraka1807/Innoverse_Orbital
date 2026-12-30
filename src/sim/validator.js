@@ -44,6 +44,13 @@ export function proposeAvoidanceManoeuvres(satelliteId) {
       delta: { radiusDelta: 0.34 },
       fuelCost: 14,
     },
+    {
+      id: 'MN-04',
+      satelliteId,
+      label: 'Altitude lower (-0.40 u)',
+      delta: { radiusDelta: -0.4 },
+      fuelCost: 12,
+    },
   ];
 }
 

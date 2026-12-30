@@ -16,6 +16,8 @@ function formatClock(seconds) {
 export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [selectedProcedure, setSelectedProcedure] = useState(null);
+  const [explainCache, setExplainCache] = useState({});
+  const [explainLoadingId, setExplainLoadingId] = useState(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [resetToken, setResetToken] = useState(0);
   const [isLogOpen, setIsLogOpen] = useState(() =>
@@ -48,10 +50,64 @@ export default function App() {
     const initialSnapshot = getSimulationSnapshot(0);
     coordinatorRef.current.reset();
     setSelectedProcedure(null);
+    setExplainCache({});
+    setExplainLoadingId(null);
     setSnapshot(initialSnapshot);
     setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
   }, []);
+
+  const handleExplain = useCallback(
+    async (msg, procedure) => {
+      if (!procedure || procedure.notFound) return;
+      const cacheKey = `${msg.id}:${msg.type}`;
+      if (explainCache[cacheKey]) {
+        setSelectedProcedure({ ...procedure, explain: explainCache[cacheKey] });
+        return;
+      }
+
+      setExplainLoadingId(cacheKey);
+      setSelectedProcedure({ ...procedure, explain: { loading: true } });
+
+      let explainResult;
+      try {
+        const res = await fetch('/api/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            event: {
+              type: msg.type,
+              from: msg.from,
+              to: msg.to,
+              time: msg.time,
+              reason: msg.reason,
+            },
+            procedures: [
+              {
+                docId: procedure.docId,
+                title: procedure.title,
+                section: procedure.section,
+                excerpt: procedure.excerpt,
+              },
+            ],
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        explainResult = await res.json();
+      } catch {
+        explainResult = {
+          available: false,
+          message: 'LLM unavailable — showing retrieved procedure excerpt',
+          fallbackExcerpt: procedure.excerpt,
+        };
+      }
+
+      setExplainCache((prev) => ({ ...prev, [cacheKey]: explainResult }));
+      setExplainLoadingId(null);
+      setSelectedProcedure({ ...procedure, explain: explainResult });
+    },
+    [explainCache]
+  );
 
   const handleTogglePartition = useCallback(() => {
     const nextState = coordinatorRef.current.isPartitioned()
@@ -207,13 +263,23 @@ export default function App() {
                         (procedure.notFound ? (
                           <span className="log-source-empty">{procedure.message}</span>
                         ) : (
-                          <button
-                            type="button"
-                            className="log-source-btn"
-                            onClick={() => setSelectedProcedure(procedure)}
-                          >
-                            {procedure.docId} · {procedure.section}
-                          </button>
+                          <div className="log-actions">
+                            <button
+                              type="button"
+                              className="log-source-btn"
+                              onClick={() => setSelectedProcedure(procedure)}
+                            >
+                              {procedure.docId} · {procedure.section}
+                            </button>
+                            <button
+                              type="button"
+                              className="log-explain-btn"
+                              onClick={() => handleExplain(msg, procedure)}
+                              disabled={explainLoadingId === `${msg.id}:${msg.type}`}
+                            >
+                              {explainCache[`${msg.id}:${msg.type}`] ? 'Explanation' : 'Explain'}
+                            </button>
+                          </div>
                         ))}
                     </li>
                   );
@@ -251,8 +317,18 @@ export default function App() {
           <p className="proc-title">
             {selectedProcedure.title} — {selectedProcedure.section}
           </p>
+          {selectedProcedure.explain?.loading ? (
+            <p className="proc-status">Requesting explanation…</p>
+          ) : selectedProcedure.explain?.available ? (
+            <p className="proc-explain">{selectedProcedure.explain.explanation}</p>
+          ) : selectedProcedure.explain ? (
+            <p className="proc-status">{selectedProcedure.explain.message}</p>
+          ) : null}
           <p className="proc-excerpt">{selectedProcedure.excerpt}</p>
-          <p className="agent-sub">Local BM25 match (score {selectedProcedure.score}) · Read-only</p>
+          <p className="agent-sub">
+            Local BM25 match (score {selectedProcedure.score}) · Read-only
+            {selectedProcedure.explain?.available ? ` · ${selectedProcedure.explain.model}` : ''}
+          </p>
         </section>
       )}
 

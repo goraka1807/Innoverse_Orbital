@@ -480,8 +480,15 @@ body,
   color: var(--text-secondary);
 }
 
-.log-source-btn {
+.log-actions {
   margin-top: 0.22rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.log-source-btn {
   padding: 0;
   background: transparent;
   border: none;
@@ -491,6 +498,48 @@ body,
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+}
+
+.log-explain-btn {
+  padding: 0.08rem 0.34rem;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.log-explain-btn:hover,
+.log-explain-btn:focus-visible {
+  color: var(--text-primary);
+  border-color: var(--text-muted);
+}
+
+.log-explain-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.proc-status {
+  margin: 0.45rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--alert);
+}
+
+.proc-explain {
+  margin: 0.45rem 0 0;
+  padding: 0.45rem 0.55rem;
+  background: #101926;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-primary);
 }
 
 .log-source-btn:hover,

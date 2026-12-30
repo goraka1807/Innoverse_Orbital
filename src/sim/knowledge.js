@@ -19,7 +19,7 @@ export const KNOWLEDGE_CHUNKS = [
     section: 'Candidate Avoidance Manoeuvres',
     synthetic: true,
     excerpt:
-      'After task handover is awarded, the threatened satellite proposes simplified, simulated circular-orbit changes: MN-01 (+0.12 u, fuel cost 6%), MN-02 (-0.28 u, fuel cost 10%), and MN-03 (+0.34 u, fuel cost 14%).',
+      'After task handover is awarded, the threatened satellite proposes simplified, simulated circular-orbit changes: MN-01 (+0.12 u, fuel cost 6%), MN-02 (-0.28 u, fuel cost 10%), MN-03 (+0.34 u, fuel cost 14%), and MN-04 (-0.40 u, fuel cost 12%).',
   },
   {
     docId: 'PROC-COL-01',
