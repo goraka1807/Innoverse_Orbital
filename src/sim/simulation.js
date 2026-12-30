@@ -31,8 +31,9 @@ const MISSIONS = [
   'Comms',
 ];
 
-const INITIAL_FUEL = [92, 88, 95, 84, 90, 86, 79, 93, 87, 91, 82, 89];
-const INITIAL_BATTERY = [86, 91, 78, 84, 93, 80, 76, 88, 82, 90, 85, 79];
+// SAT-03 starts with high resources; SAT-05 starts low so it rejects bids by the rules.
+const INITIAL_FUEL = [90, 86, 96, 84, 28, 86, 79, 88, 85, 89, 82, 87];
+const INITIAL_BATTERY = [84, 88, 94, 82, 26, 80, 76, 85, 82, 86, 83, 79];
 
 export const SATELLITE_CONFIGS = PLANES.flatMap((plane, planeIndex) =>
   Array.from({ length: 4 }, (_, slotIndex) => {

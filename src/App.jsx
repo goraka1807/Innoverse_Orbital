@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import OrbitalScene from './components/OrbitalScene.jsx';
 import { getSimulationSnapshot } from './sim/simulation.js';
+import { createAgentCoordinator } from './sim/agents.js';
 
 function formatVec(vec) {
   return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
@@ -14,13 +15,31 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [resetToken, setResetToken] = useState(0);
+  const [isLogOpen, setIsLogOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 640 : true
+  );
+
+  const coordinatorRef = useRef(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = createAgentCoordinator();
+  }
+
   const [snapshot, setSnapshot] = useState(() => getSimulationSnapshot(0));
+  const [agentState, setAgentState] = useState(() =>
+    coordinatorRef.current.step(getSimulationSnapshot(0))
+  );
 
   const handleSnapshot = useCallback((nextSnapshot) => {
     setSnapshot(nextSnapshot);
+    const nextAgentState = coordinatorRef.current.step(nextSnapshot);
+    setAgentState(nextAgentState);
   }, []);
 
   const handleReset = useCallback(() => {
+    const initialSnapshot = getSimulationSnapshot(0);
+    coordinatorRef.current.reset();
+    setSnapshot(initialSnapshot);
+    setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
   }, []);
 
@@ -29,7 +48,16 @@ export default function App() {
     [snapshot.satellites, selectedId]
   );
 
+  const selectedMissions = useMemo(
+    () =>
+      selectedSatellite
+        ? agentState.missions.filter((m) => m.ownerId === selectedSatellite.id)
+        : [],
+    [agentState.missions, selectedSatellite]
+  );
+
   const primaryAlert = snapshot.alerts[0] ?? null;
+  const negotiation = agentState.negotiation;
 
   return (
     <div className="app">
@@ -83,6 +111,70 @@ export default function App() {
         </button>
       )}
 
+      <aside className={`agent-panel ${isLogOpen ? 'is-open' : 'is-collapsed'}`} aria-label="Agent negotiation log">
+        <div className="agent-panel-header">
+          <span className="agent-panel-title">Agent log</span>
+          {negotiation && (
+            <span
+              className={`neg-status neg-${negotiation.status.toLowerCase()}`}
+            >
+              {negotiation.status === 'AWARDED'
+                ? `${negotiation.taskId} → ${negotiation.winnerId}`
+                : negotiation.status === 'NO_BIDDER'
+                  ? 'No bidder'
+                  : 'Open'}
+            </span>
+          )}
+          <button
+            type="button"
+            className="ctrl-btn panel-toggle"
+            onClick={() => setIsLogOpen((open) => !open)}
+          >
+            {isLogOpen ? 'Hide' : 'Log'}
+          </button>
+        </div>
+
+        {isLogOpen && (
+          <>
+            <ul className="mission-list" aria-label="Observation missions">
+              {agentState.missions.map((mission) => (
+                <li key={mission.id} className="mission-item">
+                  <span className="mission-id">{mission.id}</span>
+                  <span className="mission-prio">{mission.priority}</span>
+                  <span className="mission-owner">
+                    {mission.previousOwnerId
+                      ? `${mission.previousOwnerId} → ${mission.ownerId}`
+                      : mission.ownerId}
+                  </span>
+                </li>
+              ))}
+            </ul>
+
+            <ol className="message-log" aria-live="polite">
+              {agentState.messages.length === 0 ? (
+                <li className="log-empty">No negotiation messages yet</li>
+              ) : (
+                agentState.messages.map((msg) => (
+                  <li key={msg.id} className="log-item">
+                    <div className="log-meta">
+                      <span className="log-time">{formatClock(msg.time)}</span>
+                      <span className={`log-type type-${msg.type.toLowerCase()}`}>
+                        {msg.type}
+                      </span>
+                      <span className="log-route">
+                        {msg.from} → {msg.to}
+                      </span>
+                    </div>
+                    <p className="log-reason">{msg.reason}</p>
+                  </li>
+                ))
+              )}
+            </ol>
+            <p className="agent-sub">Contract Net · Simulated negotiation</p>
+          </>
+        )}
+      </aside>
+
       <footer className="hud-bottom">
         {selectedSatellite ? (
           <section className="sat-readout" aria-live="polite" aria-label="Selected satellite state">
@@ -122,6 +214,14 @@ export default function App() {
                 <dt>Battery</dt>
                 <dd>{selectedSatellite.battery}%</dd>
               </div>
+              {selectedMissions.length > 0 && (
+                <div className="sat-grid-wide">
+                  <dt>Obs Tasks</dt>
+                  <dd>
+                    {selectedMissions.map((m) => `${m.id} (${m.priority})`).join(', ')}
+                  </dd>
+                </div>
+              )}
               <div className="sat-grid-wide">
                 <dt>Position (u)</dt>
                 <dd>{formatVec(selectedSatellite.position)}</dd>
