@@ -603,6 +603,62 @@ body,
   color: var(--text-muted);
 }
 
+.tab-group {
+  display: flex;
+  gap: 0.25rem;
+}
+
+.tab-btn {
+  padding: 0.16rem 0.44rem;
+  font-size: 0.62rem;
+}
+
+.tab-btn.is-active {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
+.ledger-view {
+  margin-top: 0.5rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border);
+}
+
+.ledger-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.ledger-status {
+  margin: 0.4rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.ledger-ok {
+  color: var(--accent);
+}
+
+.ledger-fail {
+  color: var(--alert);
+}
+
+.ledger-entry-failed {
+  border-left-color: var(--alert);
+  background: var(--alert-bg);
+  padding: 0.2rem 0.35rem 0.2rem 0.45rem;
+}
+
+.ledger-fail-tag {
+  font-family: var(--font-mono);
+  font-size: 0.58rem;
+  font-weight: 600;
+  color: var(--alert);
+  letter-spacing: 0.06em;
+}
+
 @media (max-width: 640px) {
   .sim-controls {
     width: 100%;

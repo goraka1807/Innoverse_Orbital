@@ -4,6 +4,7 @@
 import { detectConjunctions } from './simulation.js';
 import { proposeAvoidanceManoeuvres, validateManoeuvre } from './validator.js';
 import { createMessageBus, getSatelliteGroup } from './messageBus.js';
+import { createAuditLedger } from './ledger.js';
 
 export const NEGOTIATION_TIMEOUT_SECONDS = 4;
 export const HEARTBEAT_INTERVAL_SECONDS = 1;
@@ -168,6 +169,7 @@ export function createAgentCoordinator(options = {}) {
   const proposeFn = options.proposeManoeuvres ?? proposeAvoidanceManoeuvres;
 
   const messageBus = createMessageBus();
+  const ledger = options.ledger ?? createAuditLedger();
   let missions = cloneMissions(missionDefs);
   const agents = new Map();
   const messageLog = [];
@@ -206,6 +208,7 @@ export function createAgentCoordinator(options = {}) {
   function recordMessage(msg) {
     const entry = { id: ++seq, ...msg };
     messageLog.push(entry);
+    ledger.recordEvent(entry);
 
     const recipientIds = Array.from(agents.keys());
     messageBus.send(entry, recipientIds, (targetId, deliveredMsg) => {
@@ -390,6 +393,7 @@ export function createAgentCoordinator(options = {}) {
       reason: 'Communication link restored — reconciling mission ownership',
     });
     resolveConflicts(simTime);
+    ledger.mergeViews();
     lastHeartbeatAt = -Infinity;
     broadcastHeartbeats(simTime);
     return getState();
@@ -751,6 +755,7 @@ export function createAgentCoordinator(options = {}) {
 
   function reset() {
     messageBus.reset();
+    ledger.reset();
     missions = cloneMissions(missionDefs);
     messageLog.length = 0;
     handledIncidents.clear();
@@ -781,5 +786,6 @@ export function createAgentCoordinator(options = {}) {
     reset,
     agents,
     messageBus,
+    ledger,
   };
 }

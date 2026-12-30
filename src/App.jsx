@@ -4,6 +4,7 @@ import { getSimulationSnapshot } from './sim/simulation.js';
 import { createAgentCoordinator } from './sim/agents.js';
 import { getSatelliteGroup } from './sim/messageBus.js';
 import { findProcedureForMessage } from './sim/knowledge.js';
+import { isWebCryptoAvailable, tamperCopy } from './sim/ledger.js';
 
 function formatVec(vec) {
   return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
@@ -23,6 +24,9 @@ export default function App() {
   const [isLogOpen, setIsLogOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth > 640 : true
   );
+  const [panelTab, setPanelTab] = useState('log');
+  const [ledgerStatus, setLedgerStatus] = useState(null);
+  const [tamperedEntry, setTamperedEntry] = useState(null);
 
   const coordinatorRef = useRef(null);
   if (!coordinatorRef.current) {
@@ -52,9 +56,44 @@ export default function App() {
     setSelectedProcedure(null);
     setExplainCache({});
     setExplainLoadingId(null);
+    setLedgerStatus(null);
+    setTamperedEntry(null);
     setSnapshot(initialSnapshot);
     setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
+  }, []);
+
+  const handleVerifyLedger = useCallback(async () => {
+    setTamperedEntry(null);
+    const result = await coordinatorRef.current.ledger.verifyAll();
+    setLedgerStatus(result);
+  }, []);
+
+  const handleTamperDemo = useCallback(async () => {
+    const ledger = coordinatorRef.current.ledger;
+    if (!isWebCryptoAvailable()) {
+      setLedgerStatus({
+        available: false,
+        valid: false,
+        failures: [],
+        reason: 'Web Crypto API unavailable (requires HTTPS or localhost)',
+      });
+      return;
+    }
+    await ledger.flush();
+    const { tampered, chains } = tamperCopy(ledger.getChainsSnapshot());
+    if (!tampered) {
+      setLedgerStatus({
+        available: true,
+        valid: true,
+        failures: [],
+        reason: 'No ledger entries to tamper with yet',
+      });
+      return;
+    }
+    const result = await ledger.verifyAll(chains);
+    setTamperedEntry(tampered);
+    setLedgerStatus(result);
   }, []);
 
   const handleExplain = useCallback(
@@ -132,6 +171,8 @@ export default function App() {
   const primaryAlert = snapshot.alerts[0] ?? null;
   const negotiation = agentState.negotiation;
   const manoeuvre = agentState.manoeuvre;
+  const ledgerEntries = coordinatorRef.current.ledger.getMergedView();
+  const cryptoAvailable = isWebCryptoAvailable();
 
   return (
     <div className="app">
@@ -196,10 +237,35 @@ export default function App() {
         </button>
       )}
 
-      <aside className={`agent-panel ${isLogOpen ? 'is-open' : 'is-collapsed'}`} aria-label="Agent negotiation log">
+      <aside className={`agent-panel ${isLogOpen ? 'is-open' : 'is-collapsed'}`} aria-label="Agent log and audit ledger">
         <div className="agent-panel-header">
-          <span className="agent-panel-title">Agent log</span>
-          {negotiation && (
+          <div className="tab-group" role="tablist" aria-label="Panel view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelTab === 'log'}
+              className={`ctrl-btn tab-btn ${panelTab === 'log' ? 'is-active' : ''}`}
+              onClick={() => {
+                setPanelTab('log');
+                setIsLogOpen(true);
+              }}
+            >
+              Log
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelTab === 'ledger'}
+              className={`ctrl-btn tab-btn ${panelTab === 'ledger' ? 'is-active' : ''}`}
+              onClick={() => {
+                setPanelTab('ledger');
+                setIsLogOpen(true);
+              }}
+            >
+              Ledger
+            </button>
+          </div>
+          {panelTab === 'log' && negotiation && (
             <span
               className={`neg-status neg-${negotiation.status.toLowerCase()}`}
             >
@@ -215,11 +281,11 @@ export default function App() {
             className="ctrl-btn panel-toggle"
             onClick={() => setIsLogOpen((open) => !open)}
           >
-            {isLogOpen ? 'Hide' : 'Log'}
+            {isLogOpen ? 'Hide' : 'Open'}
           </button>
         </div>
 
-        {isLogOpen && (
+        {isLogOpen && panelTab === 'log' && (
           <>
             <ul className="mission-list" aria-label="Observation missions">
               {agentState.missions.map((mission) => {
@@ -297,6 +363,75 @@ export default function App() {
                 : ''}
             </p>
           </>
+        )}
+
+        {isLogOpen && panelTab === 'ledger' && (
+          <div className="ledger-view">
+            <div className="ledger-actions">
+              <button type="button" className="ctrl-btn" onClick={handleVerifyLedger}>
+                Verify
+              </button>
+              <button type="button" className="ctrl-btn" onClick={handleTamperDemo}>
+                Tamper copy
+              </button>
+            </div>
+
+            {!cryptoAvailable ? (
+              <p className="ledger-status ledger-fail">
+                Web Crypto API unavailable (requires HTTPS or localhost). Cannot verify signatures.
+              </p>
+            ) : ledgerStatus ? (
+              <p
+                className={`ledger-status ${
+                  ledgerStatus.valid ? 'ledger-ok' : 'ledger-fail'
+                }`}
+              >
+                {ledgerStatus.valid
+                  ? `Verified: ${ledgerStatus.reason}`
+                  : `FAILED: ${ledgerStatus.reason}`}
+              </p>
+            ) : (
+              <p className="ledger-status">Click Verify to check ECDSA signatures and hash links.</p>
+            )}
+
+            <ol className="message-log" aria-label="Audit ledger entries">
+              {ledgerEntries.length === 0 ? (
+                <li className="log-empty">No signed ledger entries yet</li>
+              ) : (
+                ledgerEntries.map((entry) => {
+                  const isFailed =
+                    (tamperedEntry &&
+                      tamperedEntry.actor === entry.actor &&
+                      tamperedEntry.seq === entry.seq) ||
+                    ledgerStatus?.failures?.some(
+                      (f) => f.actor === entry.actor && f.failedSeq === entry.seq
+                    );
+                  return (
+                    <li
+                      key={`${entry.actor}-${entry.seq}`}
+                      className={`log-item ${isFailed ? 'ledger-entry-failed' : ''}`}
+                    >
+                      <div className="log-meta">
+                        <span className="log-time">
+                          {entry.actor} #{entry.seq}
+                        </span>
+                        <span className={`log-type type-${entry.event.type.toLowerCase()}`}>
+                          {entry.event.type}
+                        </span>
+                        <span className="log-time">{formatClock(entry.timestamp)}</span>
+                        {isFailed && <span className="ledger-fail-tag">FAILED</span>}
+                      </div>
+                      <p className="log-reason">
+                        {entry.hash.slice(0, 12)}… · prev {entry.prevHash.slice(0, 8)}
+                        {entry.prevHash !== 'GENESIS' ? '…' : ''}
+                      </p>
+                    </li>
+                  );
+                })
+              )}
+            </ol>
+            <p className="agent-sub">ECDSA P-256 · SHA-256 · In-memory demo keys</p>
+          </div>
         )}
       </aside>
 
