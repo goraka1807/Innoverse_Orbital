@@ -99,7 +99,42 @@ test('reconnect picks highest version claimant when original owner is unhealthy'
   assert.equal(obs02After.provisionalClaims.length, 0);
 });
 
-test('validator rejects manoeuvre during partition when peer data is stale', () => {
+test('validator approves safe manoeuvre after a 30s partition using age-grown margin', () => {
+  const coordinator = createAgentCoordinator();
+  advance(coordinator, 0, 2, 0.5);
+  coordinator.disconnect(2);
+
+  const peerKnowledge = coordinator.agents.get('SAT-07').getPeerKnowledge();
+  // 30s into the partition: still within bounded max age (60s), margin grows with age (+0.030 u)
+  const partitionTime = 32;
+
+  const tightMn = proposeAvoidanceManoeuvres('SAT-07').find((c) => c.id === 'MN-02');
+  const tightVerdict = validateManoeuvre('SAT-07', tightMn, partitionTime, {
+    partitioned: true,
+    peerKnowledge,
+  });
+  assert.equal(tightVerdict.approved, false);
+  assert.ok(!tightVerdict.stale, 'should fail clearance margin, not stale-data rejection');
+  assert.match(tightVerdict.reason, /margin for/i);
+
+  const safeMn = {
+    id: 'MN-SAFE',
+    satelliteId: 'SAT-07',
+    label: 'Altitude lower (-0.40 u)',
+    delta: { radiusDelta: -0.4 },
+    fuelCost: 12,
+  };
+  const safeVerdict = validateManoeuvre('SAT-07', safeMn, partitionTime, {
+    partitioned: true,
+    peerKnowledge,
+  });
+
+  assert.equal(safeVerdict.approved, true);
+  assert.ok(safeVerdict.ageMargin > 0.025, `expected grown margin, got ${safeVerdict.ageMargin}`);
+  assert.match(safeVerdict.reason, /margin for/i);
+});
+
+test('validator rejects manoeuvre during partition when peer data exceeds max age', () => {
   const coordinator = createAgentCoordinator();
   advance(coordinator, 0, 2, 0.5);
   coordinator.disconnect(2);
@@ -107,7 +142,7 @@ test('validator rejects manoeuvre during partition when peer data is stale', () 
   const mn02 = proposeAvoidanceManoeuvres('SAT-07').find((c) => c.id === 'MN-02');
   const peerKnowledge = coordinator.agents.get('SAT-07').getPeerKnowledge();
 
-  // At t = 2 + MAX_PEER_DATA_AGE_SECONDS + 2, peer data from Group A is stale
+  // Beyond bounded MAX_PEER_DATA_AGE_SECONDS (60s), reject as stale
   const staleTime = 2 + MAX_PEER_DATA_AGE_SECONDS + 2;
   const verdict = validateManoeuvre('SAT-07', mn02, staleTime, {
     partitioned: true,

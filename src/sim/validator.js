@@ -16,8 +16,8 @@ import {
 
 export const MIN_FUEL_RESERVE = 20;
 export const MIN_ORBIT_RADIUS = EARTH_RADIUS + 0.25;
-export const PARTITION_SAFETY_MARGIN = 0.08;
-export const MAX_PEER_DATA_AGE_SECONDS = 6;
+export const PARTITION_MARGIN_PER_SECOND = 0.001;
+export const MAX_PEER_DATA_AGE_SECONDS = 60;
 
 // Candidate simplified avoidance manoeuvres (relative changes to a circular orbit).
 // Verdicts are computed dynamically by validateManoeuvre; none are hardcoded.
@@ -47,16 +47,42 @@ export function proposeAvoidanceManoeuvres(satelliteId) {
   ];
 }
 
+function getPeerEntry(peerKnowledge, satId) {
+  if (!peerKnowledge) return null;
+  return peerKnowledge instanceof Map ? peerKnowledge.get(satId) : peerKnowledge[satId];
+}
+
+function getPeerOrbitConfig(fallbackCfg, peerEntry) {
+  const st = peerEntry?.state;
+  if (
+    st &&
+    typeof st.radius === 'number' &&
+    typeof st.inclinationDeg === 'number' &&
+    typeof st.raanDeg === 'number' &&
+    typeof st.speed === 'number' &&
+    typeof st.initialPhase === 'number'
+  ) {
+    return {
+      ...fallbackCfg,
+      radius: st.radius,
+      inclinationDeg: st.inclinationDeg,
+      raanDeg: st.raanDeg,
+      speed: st.speed,
+      initialPhase: st.initialPhase,
+    };
+  }
+  return fallbackCfg;
+}
+
 export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {}) {
   const baseThreshold = options.threshold ?? THREAT_DISTANCE_THRESHOLD;
   const partitioned = Boolean(options.partitioned);
-  const extraMargin = partitioned ? (options.extraSafetyMargin ?? PARTITION_SAFETY_MARGIN) : 0;
-  const threshold = baseThreshold + extraMargin;
   const lookAheadSeconds = options.lookAheadSeconds ?? LOOK_AHEAD_SECONDS;
   const stepSeconds = options.stepSeconds ?? LOOK_AHEAD_STEP_SECONDS;
   const minFuelReserve = options.minFuelReserve ?? MIN_FUEL_RESERVE;
   const minOrbitRadius = options.minOrbitRadius ?? MIN_ORBIT_RADIUS;
   const maxPeerDataAge = options.maxPeerDataAge ?? MAX_PEER_DATA_AGE_SECONDS;
+  const marginPerSecond = options.marginPerSecond ?? PARTITION_MARGIN_PER_SECOND;
   const peerKnowledge = options.peerKnowledge ?? null;
 
   const satelliteConfigs = getEffectiveSatelliteConfigs(options.orbitOverrides);
@@ -72,12 +98,15 @@ export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {})
     };
   }
 
-  // During a partition, refuse to approve if last-known peer state is missing or too old.
+  // During a partition, predict unreachable peers from last-known orbit params
+  // and grow the required clearance margin with peer data age up to maxPeerDataAge.
+  let maxObservedAge = 0;
+  const effectivePeerConfigs = new Map();
+
   if (partitioned && peerKnowledge) {
     for (const sat of satelliteConfigs) {
       if (sat.id === satelliteId) continue;
-      const entry =
-        peerKnowledge instanceof Map ? peerKnowledge.get(sat.id) : peerKnowledge[sat.id];
+      const entry = getPeerEntry(peerKnowledge, sat.id);
       if (!entry) {
         return {
           approved: false,
@@ -89,7 +118,7 @@ export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {})
           stale: true,
         };
       }
-      const age = simTime - entry.timestamp;
+      const age = Math.max(0, simTime - entry.timestamp);
       if (age > maxPeerDataAge) {
         return {
           approved: false,
@@ -101,8 +130,13 @@ export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {})
           stale: true,
         };
       }
+      if (age > maxObservedAge) maxObservedAge = age;
+      effectivePeerConfigs.set(sat.id, getPeerOrbitConfig(sat, entry));
     }
   }
+
+  const ageMargin = partitioned ? maxObservedAge * marginPerSecond : 0;
+  const threshold = baseThreshold + ageMargin;
 
   const currentFuel =
     typeof options.currentFuel === 'number' ? options.currentFuel : baseSat.baseFuel;
@@ -151,7 +185,8 @@ export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {})
 
     for (const sat of satelliteConfigs) {
       if (sat.id === satelliteId) continue;
-      const dist = distanceBetween(candidatePos, getBodyKinematics(sat, sampleTime).position);
+      const peerCfg = effectivePeerConfigs.get(sat.id) ?? sat;
+      const dist = distanceBetween(candidatePos, getBodyKinematics(peerCfg, sampleTime).position);
       if (dist < minDistance) {
         minDistance = dist;
         closestObjectId = sat.id;
@@ -160,25 +195,34 @@ export function validateManoeuvre(satelliteId, manoeuvre, simTime, options = {})
     }
   }
 
+  const marginNote =
+    partitioned && ageMargin > 0
+      ? ` (incl. +${ageMargin.toFixed(3)} u margin for ${maxObservedAge.toFixed(1)}s data age)`
+      : '';
+
   if (minDistance <= threshold) {
     return {
       approved: false,
       manoeuvreId: manoeuvre.id,
-      reason: `Rejected: ${minDistance.toFixed(3)} u ≤ ${threshold.toFixed(2)} u vs ${closestObjectId} at T+${(simTime + tcaOffset).toFixed(1)}s`,
+      reason: `Rejected: ${minDistance.toFixed(3)} u ≤ ${threshold.toFixed(3)} u${marginNote} vs ${closestObjectId} at T+${(simTime + tcaOffset).toFixed(1)}s`,
       minDistance,
       closestObjectId,
       tcaOffset,
       fuelAfter,
+      threshold,
+      ageMargin,
     };
   }
 
   return {
     approved: true,
     manoeuvreId: manoeuvre.id,
-    reason: `Approved: min ${minDistance.toFixed(3)} u > ${threshold.toFixed(2)} u vs ${closestObjectId}; fuel after ${fuelAfter}% ≥ ${minFuelReserve}%`,
+    reason: `Approved: min ${minDistance.toFixed(3)} u > ${threshold.toFixed(3)} u${marginNote} vs ${closestObjectId}; fuel after ${fuelAfter}% ≥ ${minFuelReserve}%`,
     minDistance,
     closestObjectId,
     tcaOffset,
     fuelAfter,
+    threshold,
+    ageMargin,
   };
 }

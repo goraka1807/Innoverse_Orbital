@@ -3,6 +3,7 @@ import OrbitalScene from './components/OrbitalScene.jsx';
 import { getSimulationSnapshot } from './sim/simulation.js';
 import { createAgentCoordinator } from './sim/agents.js';
 import { getSatelliteGroup } from './sim/messageBus.js';
+import { findProcedureForMessage } from './sim/knowledge.js';
 
 function formatVec(vec) {
   return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
@@ -14,6 +15,7 @@ function formatClock(seconds) {
 
 export default function App() {
   const [selectedId, setSelectedId] = useState(null);
+  const [selectedProcedure, setSelectedProcedure] = useState(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const [resetToken, setResetToken] = useState(0);
   const [isLogOpen, setIsLogOpen] = useState(() =>
@@ -45,6 +47,7 @@ export default function App() {
   const handleReset = useCallback(() => {
     const initialSnapshot = getSimulationSnapshot(0);
     coordinatorRef.current.reset();
+    setSelectedProcedure(null);
     setSnapshot(initialSnapshot);
     setAgentState(coordinatorRef.current.step(initialSnapshot));
     setResetToken((n) => n + 1);
@@ -186,20 +189,35 @@ export default function App() {
               {agentState.messages.length === 0 ? (
                 <li className="log-empty">No negotiation messages yet</li>
               ) : (
-                agentState.messages.map((msg) => (
-                  <li key={msg.id} className="log-item">
-                    <div className="log-meta">
-                      <span className="log-time">{formatClock(msg.time)}</span>
-                      <span className={`log-type type-${msg.type.toLowerCase()}`}>
-                        {msg.type}
-                      </span>
-                      <span className="log-route">
-                        {msg.from} → {msg.to}
-                      </span>
-                    </div>
-                    <p className="log-reason">{msg.reason}</p>
-                  </li>
-                ))
+                agentState.messages.map((msg) => {
+                  const procedure = findProcedureForMessage(msg);
+                  return (
+                    <li key={msg.id} className="log-item">
+                      <div className="log-meta">
+                        <span className="log-time">{formatClock(msg.time)}</span>
+                        <span className={`log-type type-${msg.type.toLowerCase()}`}>
+                          {msg.type}
+                        </span>
+                        <span className="log-route">
+                          {msg.from} → {msg.to}
+                        </span>
+                      </div>
+                      <p className="log-reason">{msg.reason}</p>
+                      {procedure &&
+                        (procedure.notFound ? (
+                          <span className="log-source-empty">{procedure.message}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="log-source-btn"
+                            onClick={() => setSelectedProcedure(procedure)}
+                          >
+                            {procedure.docId} · {procedure.section}
+                          </button>
+                        ))}
+                    </li>
+                  );
+                })
               )}
             </ol>
             <p className="agent-sub">
@@ -215,6 +233,28 @@ export default function App() {
           </>
         )}
       </aside>
+
+      {selectedProcedure && (
+        <section className="proc-modal" role="dialog" aria-label="Procedure reference">
+          <div className="proc-header">
+            <span className="proc-id">{selectedProcedure.docId}</span>
+            <span className="sim-label">SYNTHETIC</span>
+            <button
+              type="button"
+              className="sat-close"
+              onClick={() => setSelectedProcedure(null)}
+              aria-label="Close procedure"
+            >
+              ×
+            </button>
+          </div>
+          <p className="proc-title">
+            {selectedProcedure.title} — {selectedProcedure.section}
+          </p>
+          <p className="proc-excerpt">{selectedProcedure.excerpt}</p>
+          <p className="agent-sub">Local BM25 match (score {selectedProcedure.score}) · Read-only</p>
+        </section>
+      )}
 
       <footer className="hud-bottom">
         {selectedSatellite ? (

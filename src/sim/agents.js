@@ -46,12 +46,16 @@ function createAgent(id, assignedMissionIds) {
     id,
     group: getSatelliteGroup(id),
     updateState(satState) {
-      // Agent only stores a shallow copy of its own state.
+      // Agent only stores a shallow copy of its own state (including its own circular orbit params).
       ownState = satState
         ? {
             id: satState.id,
             planeName: satState.planeName,
             inclinationDeg: satState.inclinationDeg,
+            raanDeg: satState.raanDeg,
+            radius: satState.radius,
+            speed: satState.speed,
+            initialPhase: satState.initialPhase,
             fuel: satState.fuel,
             battery: satState.battery,
             status: satState.status,
