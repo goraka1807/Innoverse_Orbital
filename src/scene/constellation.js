@@ -1,4 +1,6 @@
+
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   DEBRIS_CONFIGS,
   EARTH_RADIUS,
@@ -13,10 +15,6 @@ export { EARTH_RADIUS };
 const ORBIT_COLOR_DEFAULT = 0x3b5169;
 const ORBIT_COLOR_ACTIVE = 0x7cb0e0;
 const ORBIT_COLOR_ALERT = 0xd9903d;
-
-const SAT_COLOR_DEFAULT = 0xd3dde8;
-const SAT_COLOR_ACTIVE = 0xffffff;
-const SAT_COLOR_ALERT = 0xd9903d;
 
 const DEBRIS_COLOR_DEFAULT = 0x8a95a3;
 const DEBRIS_COLOR_ALERT = 0xe09640;
@@ -44,15 +42,119 @@ function buildOrbitLine(radius, inclinationDeg, raanDeg, color, opacity) {
   return new THREE.LineLoop(geometry, material);
 }
 
+function extractGeometryGroup(sourceGeometry, start, count) {
+  const sourceIndices = sourceGeometry.index?.array;
+  const indices = sourceIndices
+    ? sourceIndices.slice(start, start + count)
+    : Array.from({ length: count }, (_, index) => start + index);
+  const geometry = new THREE.BufferGeometry();
+
+  for (const [name, sourceAttribute] of Object.entries(sourceGeometry.attributes)) {
+    const itemSize = sourceAttribute.itemSize;
+    const values = new sourceAttribute.array.constructor(indices.length * itemSize);
+    for (let index = 0; index < indices.length; index++) {
+      for (let component = 0; component < itemSize; component++) {
+        values[index * itemSize + component] = sourceAttribute.getComponent(
+          indices[index],
+          component
+        );
+      }
+    }
+    geometry.setAttribute(
+      name,
+      new THREE.BufferAttribute(values, itemSize, sourceAttribute.normalized)
+    );
+  }
+
+  return geometry;
+}
+
+function buildSatelliteBatches(satelliteRoot, instanceCount) {
+  satelliteRoot.updateMatrixWorld(true);
+  const bounds = new THREE.Box3().setFromObject(satelliteRoot);
+  if (bounds.isEmpty()) throw new Error('Satellite GLB contains no renderable geometry.');
+
+  const dimensions = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+  const rootInverse = satelliteRoot.matrixWorld.clone().invert();
+  center.applyMatrix4(rootInverse);
+  const modelScale = (EARTH_RADIUS * 0.37) / Math.max(dimensions.x, dimensions.y, dimensions.z);
+  const materialBuckets = new Map();
+
+  satelliteRoot.traverse((object) => {
+    if (!object.isMesh || object.isSkinnedMesh || !object.geometry) return;
+
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    const geometryGroups = object.geometry.groups.length
+      ? object.geometry.groups
+      : [{
+          start: 0,
+          count: object.geometry.index?.count ?? object.geometry.attributes.position.count,
+          materialIndex: 0,
+        }];
+    const relativeMatrix = rootInverse.clone().multiply(object.matrixWorld);
+
+    for (const sourceGroup of geometryGroups) {
+      const material = materials[sourceGroup.materialIndex] ?? materials[0];
+      if (!material) continue;
+
+      const piece = extractGeometryGroup(object.geometry, sourceGroup.start, sourceGroup.count);
+      piece.applyMatrix4(relativeMatrix);
+      const attributeSignature = Object.entries(piece.attributes)
+        .map(([name, attribute]) =>
+          `${name}:${attribute.itemSize}:${attribute.normalized}:${attribute.array.constructor.name}`
+        )
+        .sort()
+        .join('|');
+      const key = `${material.uuid}|${attributeSignature}`;
+      let bucket = materialBuckets.get(key);
+      if (!bucket) {
+        bucket = { material, geometries: [] };
+        materialBuckets.set(key, bucket);
+      }
+      bucket.geometries.push(piece);
+    }
+  });
+
+  const batches = [];
+  for (const bucket of materialBuckets.values()) {
+    const geometry = mergeGeometries(bucket.geometries, false);
+    bucket.geometries.forEach((piece) => piece.dispose());
+    if (!geometry) {
+      batches.forEach((batch) => batch.geometry.dispose());
+      throw new Error('Satellite GLB geometry could not be batched without changing attributes.');
+    }
+
+    const instances = new THREE.InstancedMesh(geometry, bucket.material, instanceCount);
+    instances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    instances.frustumCulled = false;
+    batches.push({ geometry, instances });
+  }
+
+  const boundingSphere = bounds.getBoundingSphere(new THREE.Sphere());
+  const localTransform = new THREE.Matrix4().compose(
+    center.multiplyScalar(-modelScale),
+    new THREE.Quaternion(),
+    new THREE.Vector3(modelScale, modelScale, modelScale)
+  );
+  return {
+    batches,
+    localTransform,
+    hitRadius: Math.max(boundingSphere.radius * modelScale, 0.18),
+  };
+}
+
 export function createConstellation() {
   const group = new THREE.Group();
   const orbitLines = [];
   const debrisLines = [];
   const hitTargets = [];
   const satellites = new Map();
+  const satelliteEntries = [];
+  let satelliteBatches = [];
+  let satelliteLocalTransform = new THREE.Matrix4();
   const debrisMap = new Map();
 
-  const bodyGeometry = new THREE.OctahedronGeometry(0.052, 0);
   const debrisGeometry = new THREE.TetrahedronGeometry(0.038, 0);
   const hitGeometry = new THREE.SphereGeometry(0.18, 12, 12);
   const hitMaterial = new THREE.MeshBasicMaterial({
@@ -113,24 +215,18 @@ export function createConstellation() {
     debrisLines.push({ id: cfg.id, line });
   });
 
-  // Build 12 satellite markers + generous invisible hit spheres
-  SATELLITE_CONFIGS.forEach((cfg) => {
+  // Keep independent simulation anchors and invisible hit targets for picking.
+  SATELLITE_CONFIGS.forEach((cfg, slot) => {
     const anchor = new THREE.Group();
-    const material = new THREE.MeshStandardMaterial({
-      color: SAT_COLOR_DEFAULT,
-      roughness: 0.35,
-      metalness: 0.45,
-    });
-    const marker = new THREE.Mesh(bodyGeometry, material);
-    anchor.add(marker);
-
     const hitMesh = new THREE.Mesh(hitGeometry, hitMaterial);
     hitMesh.userData.satelliteId = cfg.id;
     anchor.add(hitMesh);
 
     group.add(anchor);
     hitTargets.push(hitMesh);
-    satellites.set(cfg.id, { config: cfg, anchor, marker, material });
+    const entry = { config: cfg, anchor, hitMesh, slot };
+    satellites.set(cfg.id, entry);
+    satelliteEntries.push(entry);
   });
 
   // Build 6 synthetic debris markers
@@ -162,8 +258,27 @@ export function createConstellation() {
   group.add(linkLines);
 
   const tmpColor = new THREE.Color();
+  const orbitalVelocity = new THREE.Vector3();
+  const localForward = new THREE.Vector3(0, 0, 1);
+  const rollAxis = new THREE.Vector3(0, 0, 1);
+  const rollQuaternion = new THREE.Quaternion();
+  const instanceTransform = new THREE.Matrix4();
 
   let activeId = null;
+
+  function setSatelliteAsset(satelliteRoot) {
+    try {
+      const asset = buildSatelliteBatches(satelliteRoot, satelliteEntries.length);
+      satelliteBatches = asset.batches;
+      satelliteLocalTransform = asset.localTransform;
+      satelliteEntries.forEach((entry) => {
+        entry.hitMesh.scale.setScalar(asset.hitRadius / 0.18);
+      });
+      satelliteBatches.forEach(({ instances }) => group.add(instances));
+    } catch (error) {
+      console.error('[ORBITAL] Could not instance satellite GLB:', error);
+    }
+  }
 
   function setSelected(id) {
     activeId = id;
@@ -184,19 +299,32 @@ export function createConstellation() {
       if (isAlert && !firstAlertSat) firstAlertSat = satState;
 
       entry.anchor.position.set(satState.position.x, satState.position.y, satState.position.z);
-      entry.marker.rotation.y = snapshot.simTime * 0.4;
-      entry.marker.scale.setScalar(isSelected ? 1.45 : isAlert ? 1.25 : 1);
+      orbitalVelocity.set(satState.velocity.x, satState.velocity.y, satState.velocity.z);
+      if (orbitalVelocity.lengthSq() > 0) {
+        entry.anchor.quaternion.setFromUnitVectors(localForward, orbitalVelocity.normalize());
+      }
+      rollQuaternion.setFromAxisAngle(
+        rollAxis,
+        snapshot.simTime * 0.12 + entry.config.initialPhase
+      );
+      entry.anchor.quaternion.multiply(rollQuaternion);
+      entry.anchor.updateMatrixWorld(true);
 
       if (isSelected) {
-        entry.material.color.setHex(SAT_COLOR_ACTIVE);
         selectionRing.position.copy(entry.anchor.position);
         selectionRing.quaternion.copy(camera.quaternion);
-      } else if (isAlert) {
-        entry.material.color.setHex(SAT_COLOR_ALERT);
-      } else {
-        entry.material.color.setHex(SAT_COLOR_DEFAULT);
       }
     }
+
+    satelliteBatches.forEach(({ instances }) => {
+      satelliteEntries.forEach((entry) => {
+        instances.setMatrixAt(
+          entry.slot,
+          instanceTransform.multiplyMatrices(entry.anchor.matrixWorld, satelliteLocalTransform)
+        );
+      });
+      instances.instanceMatrix.needsUpdate = true;
+    });
 
     orbitLines.forEach((line, idx) => {
       const isHighlighted = idx === activePlaneIndex;
@@ -275,7 +403,6 @@ export function createConstellation() {
   }
 
   function dispose() {
-    bodyGeometry.dispose();
     debrisGeometry.dispose();
     hitGeometry.dispose();
     hitMaterial.dispose();
@@ -284,6 +411,10 @@ export function createConstellation() {
     alertRingMaterial.dispose();
     linkGeometry.dispose();
     linkMaterial.dispose();
+    satelliteBatches.forEach(({ geometry, instances }) => {
+      group.remove(instances);
+      geometry.dispose();
+    });
     orbitLines.forEach((line) => {
       line.geometry.dispose();
       line.material.dispose();
@@ -292,9 +423,8 @@ export function createConstellation() {
       line.geometry.dispose();
       line.material.dispose();
     });
-    satellites.forEach((entry) => entry.material.dispose());
     debrisMap.forEach((entry) => entry.material.dispose());
   }
 
-  return { group, hitTargets, setSelected, applySnapshot, dispose };
+  return { group, hitTargets, setSelected, setSatelliteAsset, applySnapshot, dispose };
 }

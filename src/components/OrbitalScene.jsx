@@ -1,9 +1,36 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { createEarthTexture } from '../scene/earthTexture.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createConstellation, EARTH_RADIUS } from '../scene/constellation.js';
 import { getSimulationSnapshot } from '../sim/simulation.js';
+
+const EARTH_ASSET_URL = new URL('../../assests/blender/glb/orbital_earth_final.glb', import.meta.url).href;
+const SATELLITE_ASSET_URL = new URL('../../assests/blender/glb/satellite.glb', import.meta.url).href;
+
+function disposeModelResources(root) {
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
+
+  root.traverse((object) => {
+    if (object.geometry) geometries.add(object.geometry);
+    for (const material of Array.isArray(object.material)
+      ? object.material
+      : object.material
+        ? [object.material]
+        : []) {
+      materials.add(material);
+      for (const value of Object.values(material)) {
+        if (value?.isTexture) textures.add(value);
+      }
+    }
+  });
+
+  textures.forEach((texture) => texture.dispose());
+  materials.forEach((material) => material.dispose());
+  geometries.forEach((geometry) => geometry.dispose());
+}
 
 export default function OrbitalScene({
   selectedId,
@@ -85,10 +112,10 @@ export default function OrbitalScene({
     controls.maxDistance = 12;
 
     // Restrained mission-control lighting
-    const ambient = new THREE.AmbientLight(0x8fa4be, 0.85);
+    const ambient = new THREE.AmbientLight(0x8fa4be, 1.02);
     scene.add(ambient);
 
-    const keyLight = new THREE.DirectionalLight(0xf0f4f8, 1.85);
+    const keyLight = new THREE.DirectionalLight(0xf0f4f8, 2.1);
     keyLight.position.set(6, 4, 5);
     scene.add(keyLight);
 
@@ -119,34 +146,86 @@ export default function OrbitalScene({
     const stars = new THREE.Points(starGeometry, starMaterial);
     scene.add(stars);
 
-    // Procedural Earth (zero external downloads)
-    const earthTexture = createEarthTexture();
-    const earthGeometry = new THREE.SphereGeometry(EARTH_RADIUS, 64, 48);
-    const earthMaterial = new THREE.MeshStandardMaterial({
-      map: earthTexture,
-      roughness: 0.9,
-      metalness: 0.05,
-    });
-    const earth = new THREE.Mesh(earthGeometry, earthMaterial);
-    earth.rotation.z = THREE.MathUtils.degToRad(23.4);
-    scene.add(earth);
+    // The exported asset contains Earth, cloud, and atmosphere meshes/materials.
+    const earthRoot = new THREE.Group();
+    earthRoot.name = 'ORBITAL_EARTH_GLTF_Instance';
+    scene.add(earthRoot);
+    const earthLoader = new GLTFLoader();
+    let earthAsset = null;
+    let disposed = false;
+    earthLoader.load(
+      EARTH_ASSET_URL,
+      (gltf) => {
+        if (disposed) {
+          disposeModelResources(gltf.scene);
+          return;
+        }
+        earthAsset = gltf.scene;
+        earthAsset.traverse((object) => {
+          if (!object.isMesh) return;
 
-    // Faint horizon rim for crisp edge readability
-    const rimGeometry = new THREE.SphereGeometry(EARTH_RADIUS * 1.004, 48, 32);
-    const rimMaterial = new THREE.MeshBasicMaterial({
-      color: 0x456382,
-      wireframe: false,
-      transparent: true,
-      opacity: 0.06,
-      depthWrite: false,
-    });
-    const earthOutline = new THREE.Mesh(rimGeometry, rimMaterial);
-    earth.add(earthOutline);
+          const materials = Array.isArray(object.material)
+            ? object.material
+            : object.material
+              ? [object.material]
+              : [];
+
+          if (object.name === 'ORBITAL_EARTH_Earth') {
+            object.renderOrder = 0;
+            materials.forEach((material) => {
+              if (!material.map) return;
+              material.color.multiplyScalar(1.06);
+              material.map.colorSpace = THREE.SRGBColorSpace;
+              material.map.needsUpdate = true;
+            });
+          } else if (object.name === 'ORBITAL_EARTH_Clouds') {
+            object.renderOrder = 1;
+            materials.forEach((material) => {
+              material.transparent = true;
+              material.opacity = 0.16;
+              material.depthWrite = false;
+              material.needsUpdate = true;
+            });
+          } else if (object.name === 'ORBITAL_EARTH_Atmosphere') {
+            object.renderOrder = 2;
+            materials.forEach((material) => {
+              material.transparent = true;
+              material.opacity = 0.1;
+              material.depthWrite = false;
+              material.needsUpdate = true;
+            });
+          }
+        });
+        const assetBounds = new THREE.Box3().setFromObject(earthAsset);
+        const assetCenter = assetBounds.getCenter(new THREE.Vector3());
+        earthAsset.position.sub(assetCenter);
+        earthRoot.add(earthAsset);
+        // Presentation-only emphasis; simulated orbit and Earth radii are unchanged.
+        earthRoot.scale.setScalar(EARTH_RADIUS * 1.06);
+      },
+      undefined,
+      (error) => console.error('[ORBITAL] Failed to load Earth GLB:', error)
+    );
 
     // Constellation + debris driven by pure JS simulation
     const constellation = createConstellation();
     constellationRef.current = constellation;
     scene.add(constellation.group);
+    let satelliteAsset = null;
+    const satelliteLoader = new GLTFLoader();
+    satelliteLoader.load(
+      SATELLITE_ASSET_URL,
+      (gltf) => {
+        if (disposed) {
+          disposeModelResources(gltf.scene);
+          return;
+        }
+        satelliteAsset = gltf.scene;
+        constellation.setSatelliteAsset(satelliteAsset);
+      },
+      undefined,
+      (error) => console.error('[ORBITAL] Failed to load satellite GLB:', error)
+    );
 
     // Raycasting for click/tap selection
     const raycaster = new THREE.Raycaster();
@@ -218,7 +297,7 @@ export default function OrbitalScene({
       const simTime = simTimeRef.current;
       const snapshot = getSimulationSnapshot(simTime, simOverridesRef.current);
 
-      earth.rotation.y = simTime * 0.035;
+      earthRoot.rotation.y = simTime * 0.035;
       constellation.applySnapshot(snapshot, camera, partitionedRef.current);
 
       // Sync React HUD at ~10 Hz
@@ -242,11 +321,9 @@ export default function OrbitalScene({
       constellation.dispose();
       starGeometry.dispose();
       starMaterial.dispose();
-      earthGeometry.dispose();
-      earthMaterial.dispose();
-      earthTexture.dispose();
-      rimGeometry.dispose();
-      rimMaterial.dispose();
+      disposed = true;
+      if (earthAsset) disposeModelResources(earthAsset);
+      if (satelliteAsset) disposeModelResources(satelliteAsset);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
