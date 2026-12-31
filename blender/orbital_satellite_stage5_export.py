@@ -275,8 +275,17 @@ shared_mesh_data = {
 # Save an independent export-ready project; source Stage 4 remains untouched.
 # ---------------------------------------------------------------------------
 
-selected_before = list(bpy.context.selected_objects)
-active_before = bpy.context.view_layer.objects.active
+# Save current selection using the active view layer.
+# Avoid bpy.context.selected_objects for compatibility.
+view_layer = bpy.context.view_layer
+
+selected_before = [
+    obj for obj in view_layer.objects
+    if obj.select_get()
+]
+
+active_before = view_layer.objects.active
+
 print(f"Saving separate export-ready Blender project: {EXPORT_READY_BLEND}")
 bpy.ops.wm.save_as_mainfile(filepath=EXPORT_READY_BLEND)
 
@@ -322,12 +331,16 @@ except Exception as error:
         f"compatible with this Blender build. Original error: {type(error).__name__}: {error}"
     ) from error
 finally:
+    view_layer = bpy.context.view_layer
+
     bpy.ops.object.select_all(action="DESELECT")
+
     for obj in selected_before:
-        if obj.name in bpy.context.view_layer.objects:
+        if obj.name in view_layer.objects:
             obj.select_set(True)
-    if active_before and active_before.name in bpy.context.view_layer.objects:
-        bpy.context.view_layer.objects.active = active_before
+
+    if active_before and active_before.name in view_layer.objects:
+        view_layer.objects.active = active_before
 
 
 # ---------------------------------------------------------------------------
