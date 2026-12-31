@@ -117,11 +117,9 @@ function createCinematicPass() {
   return new ShaderPass({
     uniforms: {
       tDiffuse: { value: null },
-      sunPosition: { value: new THREE.Vector2(-2, -2) },
       cameraMotion: { value: new THREE.Vector2() },
       zoomMotion: { value: 0 },
       motionStrength: { value: 0 },
-      shaftStrength: { value: 0.035 },
     },
     vertexShader: `
       varying vec2 vUv;
@@ -132,16 +130,10 @@ function createCinematicPass() {
     `,
     fragmentShader: `
       uniform sampler2D tDiffuse;
-      uniform vec2 sunPosition;
       uniform vec2 cameraMotion;
       uniform float zoomMotion;
       uniform float motionStrength;
-      uniform float shaftStrength;
       varying vec2 vUv;
-
-      float orbitalLuminance(vec3 color) {
-        return dot(color, vec3(0.2126, 0.7152, 0.0722));
-      }
 
       void main() {
         vec4 source = texture2D(tDiffuse, vUv);
@@ -154,19 +146,6 @@ function createCinematicPass() {
           blurred += texture2D(tDiffuse, vUv + offset * 0.5).rgb * 0.25;
           blurred += texture2D(tDiffuse, vUv - offset * 0.5).rgb * 0.25;
           color = mix(color, blurred, motionStrength);
-        }
-
-        bool sunOnScreen = sunPosition.x >= 0.0 && sunPosition.x <= 1.0 &&
-                           sunPosition.y >= 0.0 && sunPosition.y <= 1.0;
-        if (sunOnScreen && shaftStrength > 0.0) {
-          float distanceToSun = length(sunPosition - vUv);
-          float radialFalloff = 1.0 - smoothstep(0.025, 0.48, distanceToSun);
-          float darkSpaceMask = 1.0 - smoothstep(0.08, 0.38, orbitalLuminance(color));
-          float angle = atan(vUv.y - sunPosition.y, vUv.x - sunPosition.x);
-          float beamLobes = pow(max(cos(angle * 10.0), 0.0), 5.0);
-          float restrainedShafts = 0.62 + 0.38 * beamLobes;
-          float rayEnergy = radialFalloff * darkSpaceMask * restrainedShafts;
-          color += vec3(0.3, 0.42, 0.65) * rayEnergy * shaftStrength;
         }
 
         gl_FragColor = vec4(color, source.a);
@@ -266,7 +245,7 @@ float orbitalViewFacing = clamp(
 );
 float orbitalAtmosphereRim = pow(1.0 - orbitalViewFacing, 2.2);
 diffuseColor.a *= orbitalAtmosphereRim * 0.34;
-totalEmissiveRadiance *= orbitalAtmosphereRim * 4.0;`
+totalEmissiveRadiance *= 0.0;`
     );
   };
   material.customProgramCacheKey = () => 'orbital-earth-atmosphere-fresnel-v1';
@@ -425,14 +404,17 @@ export default function OrbitalScene({
     scene.add(sunSprite);
 
     const previousCameraQuaternion = camera.quaternion.clone();
+    const previousCameraPosition = camera.position.clone();
+    const cameraDeltaPosition = new THREE.Vector3();
     const inversePreviousCameraQuaternion = new THREE.Quaternion();
     const cameraDeltaQuaternion = new THREE.Quaternion();
     const cameraMotionAxis = new THREE.Vector3();
     const cameraRight = new THREE.Vector3(1, 0, 0);
     const cameraUp = new THREE.Vector3(0, 1, 0);
     const cameraMotion = new THREE.Vector2();
-    const projectedSunPosition = new THREE.Vector3();
+    const requestedCameraMotion = new THREE.Vector2();
     let previousCameraDistance = camera.position.distanceTo(controls.target);
+    let smoothedMotionStrength = 0;
 
     // Subtle sparse background stars (no glow)
     const starCount = 260;
@@ -611,6 +593,7 @@ export default function OrbitalScene({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      composer.setSize(w, h);
     });
     resizeObserver.observe(container);
 
@@ -646,38 +629,56 @@ export default function OrbitalScene({
       const cameraAngle = 2 * Math.acos(
         THREE.MathUtils.clamp(Math.abs(cameraDeltaQuaternion.w), 0, 1)
       );
-      cameraMotion.set(0, 0);
+      requestedCameraMotion.set(0, 0);
+      cameraRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+      cameraUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
       if (cameraAngle > 1e-5) {
         cameraMotionAxis.set(
           cameraDeltaQuaternion.x,
           cameraDeltaQuaternion.y,
           cameraDeltaQuaternion.z
         ).normalize();
-        cameraRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
-        cameraUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
-        cameraMotion
-          .set(cameraMotionAxis.dot(cameraUp), -cameraMotionAxis.dot(cameraRight))
-          .multiplyScalar(cameraAngle * 0.14);
-        if (cameraMotion.length() > 0.006) cameraMotion.setLength(0.006);
+        requestedCameraMotion.set(
+          cameraMotionAxis.dot(cameraUp) * cameraAngle / (4 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)),
+          -cameraMotionAxis.dot(cameraRight) * cameraAngle /
+            (4 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect)
+        );
       }
 
       const cameraDistance = camera.position.distanceTo(controls.target);
-      const zoomMotion = Math.min(
-        Math.abs(Math.log(cameraDistance / previousCameraDistance)) * 0.12,
-        0.006
+      cameraDeltaPosition.subVectors(camera.position, previousCameraPosition);
+      const distanceToScene = Math.max(camera.position.length(), 0.1);
+      const tangentHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+      requestedCameraMotion.x -= cameraDeltaPosition.dot(cameraRight) /
+        (4 * distanceToScene * tangentHalfFov * camera.aspect);
+      requestedCameraMotion.y += cameraDeltaPosition.dot(cameraUp) /
+        (4 * distanceToScene * tangentHalfFov);
+      if (requestedCameraMotion.length() > 0.004) requestedCameraMotion.setLength(0.004);
+
+      const targetZoomMotion = Math.min(
+        Math.abs(Math.log(cameraDistance / previousCameraDistance)) * 0.012,
+        0.0015
       );
-      const motionStrength = Math.min(cameraMotion.length() * 100 + zoomMotion * 80, 0.2);
+      const targetMotionStrength = Math.min(
+        requestedCameraMotion.length() * 18 + targetZoomMotion * 30,
+        0.08
+      );
+      const motionSmoothing = 1 - Math.exp(-dt * (targetMotionStrength > smoothedMotionStrength ? 24 : 7));
+      cameraMotion.lerp(requestedCameraMotion, motionSmoothing);
+      smoothedMotionStrength += (targetMotionStrength - smoothedMotionStrength) * motionSmoothing;
+      const zoomMotion = THREE.MathUtils.damp(
+        cinematicPass.uniforms.zoomMotion.value,
+        targetZoomMotion,
+        targetZoomMotion > cinematicPass.uniforms.zoomMotion.value ? 24 : 7,
+        dt
+      );
       previousCameraQuaternion.copy(camera.quaternion);
+      previousCameraPosition.copy(camera.position);
       previousCameraDistance = cameraDistance;
 
-      projectedSunPosition.copy(sunLight.position).project(camera);
-      cinematicPass.uniforms.sunPosition.value.set(
-        (projectedSunPosition.x + 1) * 0.5,
-        (projectedSunPosition.y + 1) * 0.5
-      );
       cinematicPass.uniforms.cameraMotion.value.copy(cameraMotion);
       cinematicPass.uniforms.zoomMotion.value = zoomMotion;
-      cinematicPass.uniforms.motionStrength.value = motionStrength;
+      cinematicPass.uniforms.motionStrength.value = smoothedMotionStrength;
       composer.render();
     }
     frameId = requestAnimationFrame(animate);
