@@ -2,6 +2,10 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { createConstellation, EARTH_RADIUS } from '../scene/constellation.js';
 import { getSimulationSnapshot } from '../sim/simulation.js';
 
@@ -30,6 +34,64 @@ function disposeModelResources(root) {
   textures.forEach((texture) => texture.dispose());
   materials.forEach((material) => material.dispose());
   geometries.forEach((geometry) => geometry.dispose());
+}
+
+function createSpaceEnvironment(renderer) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1024;
+  canvas.height = 512;
+  const context = canvas.getContext('2d');
+  const base = context.createLinearGradient(0, 0, 0, canvas.height);
+  base.addColorStop(0, '#050a14');
+  base.addColorStop(0.5, '#02040a');
+  base.addColorStop(1, '#07101b');
+  context.fillStyle = base;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+
+  const nebulae = [
+    { x: 0.16, y: 0.36, radius: 0.2, color: '30, 66, 112', opacity: 0.32 },
+    { x: 0.43, y: 0.67, radius: 0.16, color: '26, 79, 91', opacity: 0.2 },
+    { x: 0.72, y: 0.3, radius: 0.22, color: '56, 43, 101', opacity: 0.22 },
+    { x: 0.91, y: 0.72, radius: 0.14, color: '24, 62, 96', opacity: 0.2 },
+  ];
+  for (const nebula of nebulae) {
+    const x = nebula.x * canvas.width;
+    const y = nebula.y * canvas.height;
+    const radius = nebula.radius * canvas.width;
+    const haze = context.createRadialGradient(x, y, 0, x, y, radius);
+    haze.addColorStop(0, `rgba(${nebula.color}, ${nebula.opacity})`);
+    haze.addColorStop(0.45, `rgba(${nebula.color}, ${nebula.opacity * 0.3})`);
+    haze.addColorStop(1, `rgba(${nebula.color}, 0)`);
+    context.fillStyle = haze;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
+
+  // A restrained deterministic star field gives metallic parts varied, dark highlights.
+  let seed = 0x0b17a1;
+  const random = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  for (let index = 0; index < 900; index++) {
+    const x = random() * canvas.width;
+    const y = random() * canvas.height;
+    const radius = random() > 0.985 ? 1.15 : 0.55;
+    const opacity = 0.12 + random() * 0.3;
+    context.fillStyle = `rgba(176, 203, 235, ${opacity})`;
+    context.fillRect(x, y, radius, radius);
+  }
+
+  const equirectangular = new THREE.CanvasTexture(canvas);
+  equirectangular.mapping = THREE.EquirectangularReflectionMapping;
+  equirectangular.colorSpace = THREE.SRGBColorSpace;
+  equirectangular.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  pmremGenerator.compileEquirectangularShader();
+  const environmentTarget = pmremGenerator.fromEquirectangular(equirectangular);
+  equirectangular.dispose();
+  pmremGenerator.dispose();
+  return environmentTarget;
 }
 
 export default function OrbitalScene({
@@ -93,14 +155,42 @@ export default function OrbitalScene({
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
     const isPortrait = width < height;
-    camera.position.set(isPortrait ? 5.8 : 4.6, isPortrait ? 3.3 : 2.7, isPortrait ? 6.4 : 5.0);
+    const openingSatellite = getSimulationSnapshot(0).satellites[0];
+    const openingTarget = new THREE.Vector3(
+      openingSatellite.position.x,
+      openingSatellite.position.y,
+      openingSatellite.position.z
+    );
+    camera.position.set(
+      isPortrait ? 1.4 : 2.0,
+      isPortrait ? 0.9 : 0.65,
+      isPortrait ? 3.3 : 3.5
+    );
+    camera.lookAt(openingTarget);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      0.14,
+      0.24,
+      0.98
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+
+    const environmentTarget = createSpaceEnvironment(renderer);
+    scene.environment = environmentTarget.texture;
+    scene.environmentIntensity = 0.42;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -110,18 +200,30 @@ export default function OrbitalScene({
     controls.zoomSpeed = 0.85;
     controls.minDistance = 2.6;
     controls.maxDistance = 12;
+    controls.target.copy(openingTarget);
+    controls.update();
 
-    // Restrained mission-control lighting
-    const ambient = new THREE.AmbientLight(0x8fa4be, 1.02);
+    // Distant warm-neutral sunlight with subdued fill to retain night-side contrast.
+    const ambient = new THREE.AmbientLight(0x8fa4be, 0.34);
     scene.add(ambient);
 
-    const keyLight = new THREE.DirectionalLight(0xf0f4f8, 2.1);
-    keyLight.position.set(6, 4, 5);
-    scene.add(keyLight);
-
-    const rimLight = new THREE.DirectionalLight(0x5f7f9e, 0.65);
-    rimLight.position.set(-5, -2, -5);
-    scene.add(rimLight);
+    const sunDirection = new THREE.Vector3(0.05, 0.42, 0.9).normalize();
+    const sunLight = new THREE.DirectionalLight(0xfff4df, 2.4);
+    sunLight.name = 'ORBITAL_Distant_Sunlight';
+    sunLight.position.copy(sunDirection).multiplyScalar(60);
+    sunLight.target.position.set(0, 0, 0);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.left = -4.5;
+    sunLight.shadow.camera.right = 4.5;
+    sunLight.shadow.camera.top = 4.5;
+    sunLight.shadow.camera.bottom = -4.5;
+    sunLight.shadow.camera.near = 0.1;
+    sunLight.shadow.camera.far = 80;
+    sunLight.shadow.bias = -0.00015;
+    sunLight.shadow.normalBias = 0.018;
+    sunLight.shadow.radius = 3;
+    scene.add(sunLight, sunLight.target);
 
     // Subtle sparse background stars (no glow)
     const starCount = 260;
@@ -163,6 +265,8 @@ export default function OrbitalScene({
         earthAsset = gltf.scene;
         earthAsset.traverse((object) => {
           if (!object.isMesh) return;
+          object.castShadow = object.name === 'ORBITAL_EARTH_Earth';
+          object.receiveShadow = object.name === 'ORBITAL_EARTH_Earth';
 
           const materials = Array.isArray(object.material)
             ? object.material
@@ -173,6 +277,9 @@ export default function OrbitalScene({
           if (object.name === 'ORBITAL_EARTH_Earth') {
             object.renderOrder = 0;
             materials.forEach((material) => {
+              material.metalness = 0;
+              material.roughness = 0.74;
+              material.envMapIntensity = 0.16;
               if (!material.map) return;
               material.color.multiplyScalar(1.06);
               material.map.colorSpace = THREE.SRGBColorSpace;
@@ -189,6 +296,7 @@ export default function OrbitalScene({
           } else if (object.name === 'ORBITAL_EARTH_Atmosphere') {
             object.renderOrder = 2;
             materials.forEach((material) => {
+              material.emissiveIntensity = 1.15;
               material.transparent = true;
               material.opacity = 0.1;
               material.depthWrite = false;
@@ -221,6 +329,32 @@ export default function OrbitalScene({
           return;
         }
         satelliteAsset = gltf.scene;
+        satelliteAsset.traverse((object) => {
+          if (!object.isMesh) return;
+          object.castShadow = true;
+          object.receiveShadow = true;
+          for (const material of Array.isArray(object.material)
+            ? object.material
+            : object.material
+              ? [object.material]
+              : []) {
+            const materialName = material.name.toLowerCase();
+            if (/photovoltaic cell/.test(materialName)) {
+              material.roughness = Math.max(material.roughness, 0.34);
+              material.envMapIntensity = 0.68;
+            } else if (/solar grid|interconnect/.test(materialName)) {
+              material.roughness = Math.min(material.roughness, 0.28);
+              material.envMapIntensity = 1.05;
+            } else if (/anodised aluminium|precision anodised|titanium|fastener|panel joint/.test(materialName)) {
+              material.roughness = Math.min(material.roughness, 0.28);
+              material.envMapIntensity = 1.0;
+            } else if (/graphite|composite/.test(materialName)) {
+              material.envMapIntensity = 0.68;
+            } else {
+              material.envMapIntensity = 0.82;
+            }
+          }
+        });
         constellation.setSatelliteAsset(satelliteAsset);
       },
       undefined,
@@ -307,7 +441,7 @@ export default function OrbitalScene({
       }
 
       controls.update();
-      renderer.render(scene, camera);
+      composer.render();
     }
     frameId = requestAnimationFrame(animate);
 
@@ -318,7 +452,10 @@ export default function OrbitalScene({
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       renderer.domElement.removeEventListener('pointermove', handlePointerMove);
       controls.dispose();
+      composer.dispose();
       constellation.dispose();
+      scene.environment = null;
+      environmentTarget.dispose();
       starGeometry.dispose();
       starMaterial.dispose();
       disposed = true;

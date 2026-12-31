@@ -1,4 +1,3 @@
-
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
@@ -78,7 +77,7 @@ function buildSatelliteBatches(satelliteRoot, instanceCount) {
   const center = bounds.getCenter(new THREE.Vector3());
   const rootInverse = satelliteRoot.matrixWorld.clone().invert();
   center.applyMatrix4(rootInverse);
-  const modelScale = (EARTH_RADIUS * 0.37) / Math.max(dimensions.x, dimensions.y, dimensions.z);
+  const modelScale = (EARTH_RADIUS * 0.518) / Math.max(dimensions.x, dimensions.y, dimensions.z);
   const materialBuckets = new Map();
 
   satelliteRoot.traverse((object) => {
@@ -127,6 +126,8 @@ function buildSatelliteBatches(satelliteRoot, instanceCount) {
 
     const instances = new THREE.InstancedMesh(geometry, bucket.material, instanceCount);
     instances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    instances.castShadow = true;
+    instances.receiveShadow = true;
     instances.frustumCulled = false;
     batches.push({ geometry, instances });
   }
