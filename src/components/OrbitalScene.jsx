@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { createConstellation, EARTH_RADIUS } from '../scene/constellation.js';
@@ -92,6 +93,184 @@ function createSpaceEnvironment(renderer) {
   equirectangular.dispose();
   pmremGenerator.dispose();
   return environmentTarget;
+}
+
+function createSunGlowTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const context = canvas.getContext('2d');
+  const glow = context.createRadialGradient(64, 64, 0, 64, 64, 64);
+  glow.addColorStop(0, 'rgba(255, 248, 226, 0.95)');
+  glow.addColorStop(0.08, 'rgba(255, 241, 205, 0.72)');
+  glow.addColorStop(0.28, 'rgba(255, 226, 176, 0.22)');
+  glow.addColorStop(1, 'rgba(255, 220, 164, 0)');
+  context.fillStyle = glow;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+function createCinematicPass() {
+  return new ShaderPass({
+    uniforms: {
+      tDiffuse: { value: null },
+      sunPosition: { value: new THREE.Vector2(-2, -2) },
+      cameraMotion: { value: new THREE.Vector2() },
+      zoomMotion: { value: 0 },
+      motionStrength: { value: 0 },
+      shaftStrength: { value: 0.035 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D tDiffuse;
+      uniform vec2 sunPosition;
+      uniform vec2 cameraMotion;
+      uniform float zoomMotion;
+      uniform float motionStrength;
+      uniform float shaftStrength;
+      varying vec2 vUv;
+
+      float orbitalLuminance(vec3 color) {
+        return dot(color, vec3(0.2126, 0.7152, 0.0722));
+      }
+
+      void main() {
+        vec4 source = texture2D(tDiffuse, vUv);
+        vec3 color = source.rgb;
+
+        // Three small, symmetric taps are used only while the camera is moving.
+        if (motionStrength > 0.001) {
+          vec2 offset = cameraMotion + (vUv - 0.5) * zoomMotion;
+          vec3 blurred = color * 0.5;
+          blurred += texture2D(tDiffuse, vUv + offset * 0.5).rgb * 0.25;
+          blurred += texture2D(tDiffuse, vUv - offset * 0.5).rgb * 0.25;
+          color = mix(color, blurred, motionStrength);
+        }
+
+        bool sunOnScreen = sunPosition.x >= 0.0 && sunPosition.x <= 1.0 &&
+                           sunPosition.y >= 0.0 && sunPosition.y <= 1.0;
+        if (sunOnScreen && shaftStrength > 0.0) {
+          float distanceToSun = length(sunPosition - vUv);
+          float radialFalloff = 1.0 - smoothstep(0.025, 0.48, distanceToSun);
+          float darkSpaceMask = 1.0 - smoothstep(0.08, 0.38, orbitalLuminance(color));
+          float angle = atan(vUv.y - sunPosition.y, vUv.x - sunPosition.x);
+          float beamLobes = pow(max(cos(angle * 10.0), 0.0), 5.0);
+          float restrainedShafts = 0.62 + 0.38 * beamLobes;
+          float rayEnergy = radialFalloff * darkSpaceMask * restrainedShafts;
+          color += vec3(0.3, 0.42, 0.65) * rayEnergy * shaftStrength;
+        }
+
+        gl_FragColor = vec4(color, source.a);
+      }
+    `,
+  });
+}
+
+function configureCloudFallback(material) {
+  // The GLB contains the cloud shell but no cloud image/alpha texture; this
+  // matches the Blender builder's documented synthetic 3D-noise fallback.
+  material.metalness = 0;
+  material.roughness = 1;
+  material.transparent = true;
+  material.opacity = 1;
+  material.depthWrite = false;
+  material.depthTest = true;
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nvarying vec3 vOrbitalCloudPosition;'
+      )
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvOrbitalCloudPosition = position;'
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vOrbitalCloudPosition;
+float orbitalCloudHash(vec3 p) {
+  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+float orbitalCloudNoise(vec3 p) {
+  vec3 cell = floor(p);
+  vec3 local = fract(p);
+  local = local * local * (3.0 - 2.0 * local);
+  float c000 = orbitalCloudHash(cell + vec3(0.0, 0.0, 0.0));
+  float c100 = orbitalCloudHash(cell + vec3(1.0, 0.0, 0.0));
+  float c010 = orbitalCloudHash(cell + vec3(0.0, 1.0, 0.0));
+  float c110 = orbitalCloudHash(cell + vec3(1.0, 1.0, 0.0));
+  float c001 = orbitalCloudHash(cell + vec3(0.0, 0.0, 1.0));
+  float c101 = orbitalCloudHash(cell + vec3(1.0, 0.0, 1.0));
+  float c011 = orbitalCloudHash(cell + vec3(0.0, 1.0, 1.0));
+  float c111 = orbitalCloudHash(cell + vec3(1.0, 1.0, 1.0));
+  float low = mix(mix(c000, c100, local.x), mix(c010, c110, local.x), local.y);
+  float high = mix(mix(c001, c101, local.x), mix(c011, c111, local.x), local.y);
+  return mix(low, high, local.z);
+}
+float orbitalCloudFbm(vec3 p) {
+  float value = 0.0;
+  float amplitude = 0.5;
+  float totalAmplitude = 0.0;
+  for (int octave = 0; octave < 5; octave++) {
+    value += orbitalCloudNoise(p) * amplitude;
+    totalAmplitude += amplitude;
+    p = p * 2.0 + vec3(19.1, 7.7, 13.3);
+    amplitude *= 0.5;
+  }
+  return value / totalAmplitude;
+}`
+      )
+      .replace(
+        '#include <alphatest_fragment>',
+        `float orbitalCloudCoverage = smoothstep(
+          0.52,
+          0.70,
+  orbitalCloudFbm(normalize(vOrbitalCloudPosition) * 5.5)
+);
+        diffuseColor.a *= 0.46 * orbitalCloudCoverage;
+#include <alphatest_fragment>`
+      );
+  };
+  material.customProgramCacheKey = () => 'orbital-earth-cloud-noise-fallback-v1';
+  material.userData.cloudSource = 'Documented synthetic 3D-noise fallback; no cloud map is embedded in this GLB';
+  material.needsUpdate = true;
+}
+
+function configureAtmosphereRim(material) {
+  material.metalness = 0;
+  material.roughness = 1;
+  material.transparent = true;
+  material.opacity = 1;
+  material.depthWrite = false;
+  material.depthTest = true;
+  material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <emissivemap_fragment>',
+      `#include <emissivemap_fragment>
+float orbitalViewFacing = clamp(
+  dot(normalize(normal), normalize(vViewPosition)),
+  0.0,
+  1.0
+);
+float orbitalAtmosphereRim = pow(1.0 - orbitalViewFacing, 2.2);
+diffuseColor.a *= orbitalAtmosphereRim * 0.34;
+totalEmissiveRadiance *= orbitalAtmosphereRim * 4.0;`
+    );
+  };
+  material.customProgramCacheKey = () => 'orbital-earth-atmosphere-fresnel-v1';
+  material.needsUpdate = true;
 }
 
 export default function OrbitalScene({
@@ -186,7 +365,10 @@ export default function OrbitalScene({
       0.98
     );
     composer.addPass(bloomPass);
-    composer.addPass(new OutputPass());
+    const cinematicPass = createCinematicPass();
+    composer.addPass(cinematicPass);
+    const outputPass = new OutputPass();
+    composer.addPass(outputPass);
 
     const environmentTarget = createSpaceEnvironment(renderer);
     scene.environment = environmentTarget.texture;
@@ -224,6 +406,33 @@ export default function OrbitalScene({
     sunLight.shadow.normalBias = 0.018;
     sunLight.shadow.radius = 3;
     scene.add(sunLight, sunLight.target);
+
+    const sunGlowTexture = createSunGlowTexture();
+    const sunSpriteMaterial = new THREE.SpriteMaterial({
+      map: sunGlowTexture,
+      color: new THREE.Color(2.0, 1.78, 1.35),
+      transparent: true,
+      opacity: 0.48,
+      depthTest: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    const sunSprite = new THREE.Sprite(sunSpriteMaterial);
+    sunSprite.name = 'ORBITAL_Sun_Visual_Disc';
+    sunSprite.position.copy(sunLight.position);
+    sunSprite.scale.setScalar(0.42);
+    scene.add(sunSprite);
+
+    const previousCameraQuaternion = camera.quaternion.clone();
+    const inversePreviousCameraQuaternion = new THREE.Quaternion();
+    const cameraDeltaQuaternion = new THREE.Quaternion();
+    const cameraMotionAxis = new THREE.Vector3();
+    const cameraRight = new THREE.Vector3(1, 0, 0);
+    const cameraUp = new THREE.Vector3(0, 1, 0);
+    const cameraMotion = new THREE.Vector2();
+    const projectedSunPosition = new THREE.Vector3();
+    let previousCameraDistance = camera.position.distanceTo(controls.target);
 
     // Subtle sparse background stars (no glow)
     const starCount = 260;
@@ -265,7 +474,7 @@ export default function OrbitalScene({
         earthAsset = gltf.scene;
         earthAsset.traverse((object) => {
           if (!object.isMesh) return;
-          object.castShadow = object.name === 'ORBITAL_EARTH_Earth';
+          object.castShadow = false;
           object.receiveShadow = object.name === 'ORBITAL_EARTH_Earth';
 
           const materials = Array.isArray(object.material)
@@ -278,30 +487,20 @@ export default function OrbitalScene({
             object.renderOrder = 0;
             materials.forEach((material) => {
               material.metalness = 0;
-              material.roughness = 0.74;
-              material.envMapIntensity = 0.16;
+              material.roughness = 0.78;
+              material.envMapIntensity = 0.05;
               if (!material.map) return;
-              material.color.multiplyScalar(1.06);
               material.map.colorSpace = THREE.SRGBColorSpace;
               material.map.needsUpdate = true;
             });
           } else if (object.name === 'ORBITAL_EARTH_Clouds') {
             object.renderOrder = 1;
-            materials.forEach((material) => {
-              material.transparent = true;
-              material.opacity = 0.16;
-              material.depthWrite = false;
-              material.needsUpdate = true;
-            });
+            object.castShadow = false;
+            materials.forEach(configureCloudFallback);
           } else if (object.name === 'ORBITAL_EARTH_Atmosphere') {
             object.renderOrder = 2;
-            materials.forEach((material) => {
-              material.emissiveIntensity = 1.15;
-              material.transparent = true;
-              material.opacity = 0.1;
-              material.depthWrite = false;
-              material.needsUpdate = true;
-            });
+            object.castShadow = false;
+            materials.forEach(configureAtmosphereRim);
           }
         });
         const assetBounds = new THREE.Box3().setFromObject(earthAsset);
@@ -441,6 +640,44 @@ export default function OrbitalScene({
       }
 
       controls.update();
+
+      inversePreviousCameraQuaternion.copy(previousCameraQuaternion).invert();
+      cameraDeltaQuaternion.copy(camera.quaternion).multiply(inversePreviousCameraQuaternion);
+      const cameraAngle = 2 * Math.acos(
+        THREE.MathUtils.clamp(Math.abs(cameraDeltaQuaternion.w), 0, 1)
+      );
+      cameraMotion.set(0, 0);
+      if (cameraAngle > 1e-5) {
+        cameraMotionAxis.set(
+          cameraDeltaQuaternion.x,
+          cameraDeltaQuaternion.y,
+          cameraDeltaQuaternion.z
+        ).normalize();
+        cameraRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+        cameraUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+        cameraMotion
+          .set(cameraMotionAxis.dot(cameraUp), -cameraMotionAxis.dot(cameraRight))
+          .multiplyScalar(cameraAngle * 0.14);
+        if (cameraMotion.length() > 0.006) cameraMotion.setLength(0.006);
+      }
+
+      const cameraDistance = camera.position.distanceTo(controls.target);
+      const zoomMotion = Math.min(
+        Math.abs(Math.log(cameraDistance / previousCameraDistance)) * 0.12,
+        0.006
+      );
+      const motionStrength = Math.min(cameraMotion.length() * 100 + zoomMotion * 80, 0.2);
+      previousCameraQuaternion.copy(camera.quaternion);
+      previousCameraDistance = cameraDistance;
+
+      projectedSunPosition.copy(sunLight.position).project(camera);
+      cinematicPass.uniforms.sunPosition.value.set(
+        (projectedSunPosition.x + 1) * 0.5,
+        (projectedSunPosition.y + 1) * 0.5
+      );
+      cinematicPass.uniforms.cameraMotion.value.copy(cameraMotion);
+      cinematicPass.uniforms.zoomMotion.value = zoomMotion;
+      cinematicPass.uniforms.motionStrength.value = motionStrength;
       composer.render();
     }
     frameId = requestAnimationFrame(animate);
@@ -453,9 +690,14 @@ export default function OrbitalScene({
       renderer.domElement.removeEventListener('pointermove', handlePointerMove);
       controls.dispose();
       composer.dispose();
+      bloomPass.dispose();
+      cinematicPass.dispose();
+      outputPass.dispose();
       constellation.dispose();
       scene.environment = null;
       environmentTarget.dispose();
+      sunGlowTexture.dispose();
+      sunSpriteMaterial.dispose();
       starGeometry.dispose();
       starMaterial.dispose();
       disposed = true;
