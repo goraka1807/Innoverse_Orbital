@@ -2,17 +2,198 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import OrbitalScene from './components/OrbitalScene.jsx';
 import { getSimulationSnapshot } from './sim/simulation.js';
 import { createAgentCoordinator } from './sim/agents.js';
-import { getSatelliteGroup } from './sim/messageBus.js';
+import { getCommunicationLinks, getSatelliteGroup } from './sim/messageBus.js';
 import { findProcedureForMessage } from './sim/knowledge.js';
 import { isWebCryptoAvailable, tamperCopy } from './sim/ledger.js';
 import { DEMO_STEPS, getDemoStepCaption } from './sim/demo.js';
 
 function formatVec(vec) {
-  return `${vec.x.toFixed(2)}, ${vec.y.toFixed(2)}, ${vec.z.toFixed(2)}`;
+  return `X ${vec.x.toFixed(2)} · Y ${vec.y.toFixed(2)} · Z ${vec.z.toFixed(2)}`;
 }
 
 function formatClock(seconds) {
-  return `T+${seconds.toFixed(1).padStart(5, '0')}s`;
+  return `Simulation time ${seconds.toFixed(1)} seconds`;
+}
+
+function displayId(value) {
+  if (typeof value !== 'string') return value ?? '';
+  const satellite = value.match(/^SAT-(\d+)$/);
+  if (satellite) return `Satellite ${Number(satellite[1])}`;
+  const debris = value.match(/^DEB-(\d+)$/);
+  if (debris) return `Debris object ${Number(debris[1])}`;
+  const task = value.match(/^OBS-(\d+)$/);
+  if (task) return `Observation task ${Number(task[1])}`;
+  if (value === 'ALL') return 'All satellites';
+  if (value === 'BUS') return 'Communication system';
+  if (value === 'VALIDATOR') return 'Safety checker';
+  return value;
+}
+
+const MESSAGE_LABELS = {
+  ANNOUNCE: 'Task request',
+  BID: 'Offer to take the task',
+  REJECT: 'Task declined',
+  AWARD: 'Task assigned',
+  CONFIRM: 'Task accepted',
+  PROPOSE: 'Orbit change suggested',
+  APPROVED: 'Safety check passed',
+  REJECTED: 'Safety check failed',
+  APPLIED: 'Orbit change made',
+  THREAT_CLEARED: 'Close-pass warning cleared',
+  NO_SAFE_MANOEUVRE: 'No safe orbit change found',
+  NO_BIDDER: 'No satellite could take the task',
+  PARTITION: 'Communication interrupted',
+  RECONNECT: 'Communication restored',
+  PROVISIONAL_CLAIM: 'Temporary task assignment',
+  CONFLICT: 'Duplicate task assignment',
+  RECONCILED: 'Task assignment resolved',
+  HEARTBEAT: 'Status update',
+};
+
+function displayMessageReason(message) {
+  const reason = message.reason ?? '';
+  const task = displayId(message.taskId);
+  const actor = displayId(message.from);
+  const target = displayId(message.to);
+  if (message.type === 'ANNOUNCE') {
+    const debris = reason.match(/Threat (DEB-\d+)/)?.[1];
+    const distance = reason.match(/min ([\d.]+) u/)?.[1];
+    const seconds = reason.match(/TCA ([\d.]+)s/)?.[1];
+    return `${actor} detected a possible close pass${debris ? ` with ${displayId(debris)}` : ''}${distance ? ` at ${distance} scene units` : ''}${seconds ? ` in ${seconds} seconds` : ''}, and asked another satellite to take ${task}.`;
+  }
+  if (message.type === 'BID') return `${actor} offered to take ${task}. Suitability score: ${Number(message.score ?? 0).toFixed(2)}.`;
+  if (message.type === 'REJECT') {
+    if (/Low resources/.test(reason)) {
+      const fuel = reason.match(/fuel (\d+)% < (\d+)%/);
+      const battery = reason.match(/battery (\d+)% < (\d+)%/);
+      const details = [
+        fuel && `fuel is ${fuel[1]}%, below the ${fuel[2]}% minimum`,
+        battery && `battery charge is ${battery[1]}%, below the ${battery[2]}% minimum`,
+      ].filter(Boolean).join(' and ');
+      return `${actor} declined because ${details || 'its fuel or battery level is too low for this task'}.`;
+    }
+    if (/Inclination/.test(reason)) return `${actor} declined because its orbit does not suit this task.`;
+    if (/currently threatened/i.test(reason)) return `${actor} declined because it also needs to avoid a close pass.`;
+    return `${actor} could not take the task: ${reason.replace('Own state unavailable', 'its current status is unavailable')}.`;
+  }
+  if (message.type === 'AWARD') return `${task} was assigned to ${displayId(message.to)}.`;
+  if (message.type === 'CONFIRM') return `${actor} accepted ${task}.`;
+  if (message.type === 'PROPOSE') return `${actor} suggested ${displayManeuver(reason)}.`;
+  if (message.type === 'APPROVED' || message.type === 'REJECTED') return displaySafetyReason(reason);
+  if (message.type === 'APPLIED') {
+    const fuel = reason.match(/fuel deducted (\d+)%/)?.[1];
+    return `${actor} made the safety-checked orbit change${fuel ? `, using ${fuel}% fuel` : ''}.`;
+  }
+  if (message.type === 'THREAT_CLEARED') return 'The simulated close-pass warning ended after the orbit change.';
+  if (message.type === 'NO_SAFE_MANOEUVRE') return 'Every proposed orbit change failed the safety checks, so the satellite stayed on its current path.';
+  if (message.type === 'PARTITION') return 'Communication stopped between two groups of satellites.';
+  if (message.type === 'RECONNECT') return 'Communication returned; the satellites are checking task assignments.';
+  if (message.type === 'PROVISIONAL_CLAIM' || message.type === 'CONFLICT') return `${task} was temporarily assigned to more than one satellite.`;
+  if (message.type === 'RECONCILED') return `The satellites resolved the assignment for ${task}.`;
+  if (message.type === 'NO_BIDDER') return `No satellite could take ${task} in time.`;
+  if (reason.startsWith('Awarded ')) return `${task} was assigned to ${displayId(reason.match(/ to (SAT-\d+)/)?.[1] ?? target)}.`;
+  if (reason.startsWith('Accepted ')) return `${actor} accepted ${task}.`;
+  return reason
+    .replace(/\bSAT-(\d+)\b/g, (_, number) => `Satellite ${Number(number)}`)
+    .replace(/\bDEB-(\d+)\b/g, (_, number) => `Debris object ${Number(number)}`)
+    .replace(/\bOBS-(\d+)\b/g, (_, number) => `Observation task ${Number(number)}`)
+    .replace(/\bT\+(\d+(?:\.\d+)?)s\b/g, 'at $1 seconds')
+    .replace(/\b(\d+(?:\.\d+)?) u\b/g, '$1 scene units')
+    .replace(/\bmanoeuvre\b/gi, 'orbit change')
+    .replace(/\bvalidator\b/gi, 'safety checker')
+    .replace(/\bpartition\b/gi, 'communication interruption')
+    .replace(/\bprovisional claim\b/gi, 'temporary task assignment')
+    .replace(/\bdual ownership\b/gi, 'duplicate task assignment')
+    .replace(/\bheartbeat\b/gi, 'status update')
+    .replace(/\bNominal\b/g, 'Normal');
+}
+
+function displayManeuver(reason) {
+  const label = reason.match(/Altitude (raise|lower) \(([+-]?[\d.]+) u\)/i);
+  if (label) return `${label[1] === 'raise' ? 'raise' : 'lower'} the orbit by ${Math.abs(Number(label[2]))} scene units`;
+  return 'a possible change to the satellite’s orbit';
+}
+
+function displaySafetyReason(reason) {
+  const distance = reason.match(/min ([\d.]+) u/ )?.[1] ?? reason.match(/Rejected: ([\d.]+) u/)?.[1];
+  const limit = reason.match(/[≤>] ([\d.]+) u/)?.[1];
+  const object = reason.match(/vs (SAT-\d+|DEB-\d+)/)?.[1]
+    ?? reason.match(/closest object: (SAT-\d+|DEB-\d+)/)?.[1];
+  const time = reason.match(/at T\+([\d.]+)s/)?.[1];
+  if (/Approved:/.test(reason)) {
+    return `This orbit change passed the safety check. The closest predicted object is ${object ? displayId(object) : 'another satellite or debris object'}, at ${distance} scene units.`;
+  }
+  if (/fuel after burn/.test(reason)) {
+    const left = reason.match(/burn (\d+)%/)?.[1];
+    const reserve = reason.match(/< (\d+)%/)?.[1];
+    return `This orbit change was rejected because it would leave ${left}% fuel, below the ${reserve}% reserve.`;
+  }
+  if (/orbit radius/.test(reason)) return 'This orbit change was rejected because it would bring the satellite too close to Earth.';
+  if (/stale peer data/.test(reason)) return 'This orbit change was rejected because information about another satellite is out of date.';
+  if (/missing peer data/.test(reason)) return 'This orbit change was rejected because information about another satellite is missing.';
+  return `This orbit change was rejected because ${object ? displayId(object) : 'another object'} could pass within ${distance} scene units${limit ? `, inside the ${limit}-unit safety limit` : ''}${time ? ` in ${time} seconds` : ''}.`;
+}
+
+function displayLedgerReason(reason) {
+  if (/^Verified \d+ chain/.test(reason)) return 'All action records passed the check.';
+  if (/^Verified \d+ entries/.test(reason)) return 'All action records passed the check.';
+  if (/Web Crypto API unavailable/.test(reason)) return 'Secure browser checks are unavailable. Open this demo over a secure connection to check the records.';
+  if (/Missing public key for (.+)/.test(reason)) return `The signature from ${displayId(reason.match(/Missing public key for (.+)/)?.[1])} could not be checked because its verification key is missing.`;
+  if (/Sequence break/.test(reason)) {
+    const match = reason.match(/expected #(\d+), found #(\d+)/);
+    return `The record order is broken: entry ${match?.[1]} was expected, but entry ${match?.[2]} was found.`;
+  }
+  if (/Broken prevHash link/.test(reason)) return 'One action record no longer links to the record before it.';
+  if (/Hash mismatch/.test(reason)) return 'An action record may have been changed; its fingerprint no longer matches.';
+  if (/Invalid ECDSA signature/.test(reason)) return 'A record’s digital signature could not be checked.';
+  return 'The action history did not pass the check.';
+}
+
+function displayMissionName(name) {
+  return ({
+    'Earth Obs': 'Earth observation',
+    'Nav Sync': 'Navigation synchronization',
+    Comms: 'Communication',
+    Relay: 'Communication relay',
+    Weather: 'Weather monitoring',
+  })[name] ?? name;
+}
+
+function displayProcedure(procedure) {
+  const display = {
+    'Detection Threshold': ['When a close-pass warning appears', 'The simulation checks each satellite against each debris object for possible close approaches during the next 30 seconds. A warning appears when the predicted closest distance is 0.25 scene units or less.'],
+    'Candidate Avoidance Manoeuvres': ['Possible orbit changes', 'After a task is transferred, the satellite suggests four simple orbit changes. Each uses a different amount of fuel. The safety checker reviews every option before any change is made.'],
+    'Validator Checks': ['Safety checks', 'The safety checker compares each suggested orbit change with all other satellites and debris over the next 30 seconds. It also checks the fuel reserve and minimum distance from Earth. A satellite cannot overrule the result.'],
+    'Partition Margin and Execution': ['Safety during a communication break', 'When satellites cannot communicate, the safety checker uses the latest information it has. Older information requires a larger safety distance. If information is more than 60 seconds old, the change is not approved. The least fuel-consuming safe option is chosen; if none is safe, the satellite stays on its current path.'],
+    'Trigger and Announcement': ['When a task transfer is requested', 'When Satellite 7 receives a close-pass warning while carrying an observation task, it asks the other satellites to take over that task. The request includes the task name and what kind of orbit is suitable.'],
+    'Bid Eligibility and Rejections': ['Who can take a task', 'Each satellite checks its own status. It declines if it also faces a close pass, does not have enough fuel or battery, or follows an orbit that does not suit the task.'],
+    'Scoring and Award': ['How a task is assigned', 'Satellites that can help make an offer. The simulation compares their available fuel, battery, task workload, and ability to cover the target. The highest-scoring offer wins; if scores tie, the lower-numbered satellite wins. The process ends when everyone replies or after four seconds.'],
+    'No Bidder and Single Ownership': ['When no satellite can help', 'If no satellite offers to take the task in time, the current satellite keeps it. After a transfer, each task has one assigned satellite.'],
+    'Message Bus Partition': ['When communication is interrupted', 'A communication interruption separates the satellites into two groups. The groups cannot exchange messages and use the latest information they received about one another.'],
+    'Heartbeats and Lease Expiry': ['Status updates and temporary assignments', 'Satellites send status updates every second. A task assignment lasts four seconds and is renewed while communication works. During a communication interruption, assignments between the groups can expire.'],
+    'Provisional Claim and Conflict': ['Temporary duplicate task assignments', 'If a task owner cannot be reached after its assignment expires, another available satellite in the other group may temporarily take the task. This can briefly leave two satellites assigned to it.'],
+    'Reconnect Reconciliation': ['Resolving task assignments after communication returns', 'When communication returns, the satellites compare their assignments. A reachable original owner keeps the task; otherwise the newest assignment wins. If assignments are equally new, the lower-numbered satellite wins.'],
+  }[procedure.section];
+  return display
+    ? { ...procedure, title: 'How the simulation works', section: display[0], excerpt: display[1] }
+    : procedure;
+}
+
+function displayExplanation(text) {
+  return text
+    .replace(/\[(PROC-[A-Z]+-\d+)\]/g, '(related procedure)')
+    .replace(/\bSAT-(\d+)\b/g, (_, number) => `Satellite ${Number(number)}`)
+    .replace(/\bDEB-(\d+)\b/g, (_, number) => `Debris object ${Number(number)}`)
+    .replace(/\bOBS-(\d+)\b/g, (_, number) => `Observation task ${Number(number)}`)
+    .replace(/\bMN-(\d+)\b/g, (_, number) => `orbit-change option ${Number(number)}`)
+    .replace(/\b(\d+(?:\.\d+)?)\s*u\b/g, '$1 scene units')
+    .replace(/\bT\+(\d+(?:\.\d+)?)s\b/g, 'after $1 seconds')
+    .replace(/\bmanoeuvre\b/gi, 'orbit change')
+    .replace(/\bvalidator\b/gi, 'safety checker')
+    .replace(/\bconjunction\b/gi, 'close approach')
+    .replace(/\bseparation\b/gi, 'distance')
+    .replace(/\binclination\b/gi, 'orbit angle')
+    .replace(/\bNominal\b/g, 'Normal');
 }
 
 export default function App() {
@@ -20,11 +201,10 @@ export default function App() {
   const [selectedProcedure, setSelectedProcedure] = useState(null);
   const [explainCache, setExplainCache] = useState({});
   const [explainLoadingId, setExplainLoadingId] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [experienceMode, setExperienceMode] = useState('welcome');
   const [resetToken, setResetToken] = useState(0);
-  const [isLogOpen, setIsLogOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth > 640 : true
-  );
+  const [isLogOpen, setIsLogOpen] = useState(false);
   const [panelTab, setPanelTab] = useState('log');
   const [ledgerStatus, setLedgerStatus] = useState(null);
   const [tamperedEntry, setTamperedEntry] = useState(null);
@@ -46,6 +226,7 @@ export default function App() {
   const [agentState, setAgentState] = useState(() =>
     coordinatorRef.current.step(getSimulationSnapshot(0))
   );
+  const announcement = [...agentState.messages].reverse().find((message) => message.type === 'ANNOUNCE');
 
   useEffect(() => {
     const audio = new Audio('/audio/orbital-ambient.mp3');
@@ -153,14 +334,20 @@ export default function App() {
   const handleStartDemo = useCallback(() => {
     handleReset();
     appliedDemoStepRef.current = null;
-    if (window.innerWidth > 640) {
-      setPanelTab('log');
-      setIsLogOpen(true);
-    }
+    setExperienceMode('demo');
+    setIsLogOpen(false);
+    setSelectedId(null);
     setIsPlaying(true);
     setDemoStepStartedAt(0);
     setDemoIndex(0);
   }, [handleReset]);
+
+  const handleExplore = useCallback(() => {
+    if (experienceMode === 'welcome') setIsPlaying(true);
+    setExperienceMode('explore');
+    setDemoIndex(null);
+    setIsLogOpen(false);
+  }, [experienceMode]);
 
   const handleVerifyLedger = useCallback(async () => {
     setTamperedEntry(null);
@@ -268,15 +455,16 @@ export default function App() {
       return;
     }
 
-    if (step.action === 'focus_alert') {
+    if (step.action === 'focus_communication' && announcement?.from) {
+      setSelectedId(announcement.from);
+    }
+    if (step.action === 'focus_alert' || step.action === 'focus_response' || step.action === 'focus_outcome') {
       const satelliteId = snapshot.alerts[0]?.satelliteId ?? agentState.manoeuvre?.satelliteId;
       if (satelliteId) setSelectedId(satelliteId);
     }
-    if (step.action === 'open_log') {
-      if (window.innerWidth > 640) {
-        setPanelTab('log');
-        setIsLogOpen(true);
-      }
+    if (step.action === 'focus_coordination') {
+      const satelliteId = agentState.negotiation?.winnerId ?? agentState.manoeuvre?.satelliteId;
+      if (satelliteId) setSelectedId(satelliteId);
     }
     if (step.action === 'disconnect') {
       setAgentState(coordinatorRef.current.disconnect(snapshot.simTime));
@@ -285,13 +473,9 @@ export default function App() {
       setAgentState(coordinatorRef.current.reconnect(snapshot.simTime));
     }
     if (step.action === 'verify_ledger') {
-      if (window.innerWidth > 640) {
-        setPanelTab('ledger');
-        setIsLogOpen(true);
-      }
       void handleVerifyLedger();
     }
-  }, [demoIndex, snapshot, agentState, handleVerifyLedger]);
+  }, [demoIndex, snapshot, agentState, announcement, handleVerifyLedger]);
 
   useEffect(() => {
     if (demoIndex === null || !isPlaying) return;
@@ -306,17 +490,6 @@ export default function App() {
     setDemoStepStartedAt(demoStepStartedAt + step.durationSeconds);
     setDemoIndex(nextIndex);
   }, [demoIndex, demoStepStartedAt, isPlaying, snapshot.simTime]);
-
-  const handleSkipDemoStep = useCallback(() => {
-    if (demoIndex === null) return;
-    const nextIndex = demoIndex + 1;
-    if (nextIndex >= DEMO_STEPS.length) {
-      setDemoIndex(null);
-      return;
-    }
-    setDemoStepStartedAt(snapshot.simTime);
-    setDemoIndex(nextIndex);
-  }, [demoIndex, snapshot.simTime]);
 
   const selectedSatellite = useMemo(
     () => snapshot.satellites.find((sat) => sat.id === selectedId) ?? null,
@@ -337,6 +510,34 @@ export default function App() {
   const ledgerEntries = coordinatorRef.current.ledger.getMergedView();
   const cryptoAvailable = isWebCryptoAvailable();
   const activeDemoStep = demoIndex === null ? null : DEMO_STEPS[demoIndex];
+  const demoFocusIds = activeDemoStep?.id === 'alert'
+    ? [primaryAlert?.satelliteId ?? manoeuvre?.satelliteId, primaryAlert?.debrisId ?? manoeuvre?.incidentId?.split(':')[1]].filter(Boolean)
+    : activeDemoStep?.id === 'negotiation'
+      ? [negotiation?.initiatorId, negotiation?.winnerId].filter(Boolean)
+      : activeDemoStep?.id === 'manoeuvres' || activeDemoStep?.id === 'outcome'
+        ? [manoeuvre?.satelliteId].filter(Boolean)
+        : activeDemoStep?.id === 'communication'
+          ? [announcement?.from].filter(Boolean)
+          : [];
+  const broadcastLinks = activeDemoStep?.id === 'communication' || activeDemoStep?.id === 'negotiation'
+    ? getCommunicationLinks(snapshot.satellites.map((satellite) => satellite.id), agentState.partitioned)
+        .filter((link) => link.from === announcement?.from || link.to === announcement?.from)
+        .map((link) => [link.from, link.to])
+    : [];
+  const rejectedManoeuvres = manoeuvre?.evaluations?.some((evaluation) => !evaluation.verdict.approved);
+  const scenePresentation = {
+    focusKey: activeDemoStep?.id ?? '',
+    focusIds: demoFocusIds,
+    highlightSatelliteIds: activeDemoStep?.id === 'negotiation'
+      ? [negotiation?.initiatorId, negotiation?.winnerId].filter(Boolean)
+      : demoFocusIds.filter((id) => id.startsWith('SAT-')),
+    highlightLinks: broadcastLinks,
+    warningSatelliteId: activeDemoStep?.id === 'manoeuvres' && rejectedManoeuvres
+      ? manoeuvre?.satelliteId
+      : null,
+    showThreatCue: activeDemoStep?.id === 'alert' && Boolean(primaryAlert || manoeuvre?.incidentId),
+    threatSatelliteId: primaryAlert?.satelliteId ?? manoeuvre?.satelliteId ?? null,
+  };
   const demoElapsed = activeDemoStep
     ? Math.max(0, snapshot.simTime - demoStepStartedAt)
     : 0;
@@ -352,44 +553,38 @@ export default function App() {
         resetToken={resetToken}
         simOverrides={agentState.simOverrides}
         partitioned={agentState.partitioned}
+        presentation={scenePresentation}
         onSelect={setSelectedId}
         onSnapshot={handleSnapshot}
       />
 
-      <header className="hud-top">
+      <header className={`hud-top ${experienceMode === 'welcome' ? 'hud-top-welcome' : ''}`}>
         <div className="brand-group">
           <div className="brand">
             <h1 className="brand-title">ORBITAL</h1>
             <span className="sim-label">Simulated data</span>
           </div>
-          <p className="hud-meta">
-            12 satellites · 6 debris · {agentState.partitioned ? 'Partition A | B' : 'Links connected'}
-          </p>
         </div>
 
-        <div className="sim-controls" role="group" aria-label="Simulation controls">
-          <span className="sim-clock" aria-label="Simulation clock">
-            {formatClock(snapshot.simTime)}
-          </span>
+        {experienceMode !== 'welcome' && <div className="sim-controls" role="group" aria-label="Experience controls">
+          <button type="button" className="ctrl-btn" onClick={() => setIsPlaying((playing) => !playing)}>
+            {isPlaying ? 'Pause' : 'Resume'}
+          </button>
+          {experienceMode === 'demo' ? (
+            <button type="button" className="ctrl-btn" onClick={handleExplore}>Explore</button>
+          ) : (
+            <button type="button" className="ctrl-btn" onClick={handleStartDemo}>Guided tour</button>
+          )}
+          {experienceMode === 'demo' && (
+            <button type="button" className="ctrl-btn demo-run-btn" onClick={handleStartDemo}>Replay tour</button>
+          )}
           <button
             type="button"
-            className="ctrl-btn"
-            onClick={() => setIsPlaying((playing) => !playing)}
+            className={`ctrl-btn ${isLogOpen ? 'is-active' : ''}`}
+            onClick={() => setIsLogOpen((open) => !open)}
+            aria-expanded={isLogOpen}
           >
-            {isPlaying ? 'Pause' : 'Play'}
-          </button>
-          <button
-            type="button"
-            className={`ctrl-btn ${agentState.partitioned ? 'ctrl-btn-alert' : ''}`}
-            onClick={handleTogglePartition}
-          >
-            {agentState.partitioned ? 'Reconnect' : 'Disconnect'}
-          </button>
-          <button type="button" className="ctrl-btn" onClick={handleReset}>
-            Reset
-          </button>
-          <button type="button" className="ctrl-btn demo-run-btn" onClick={handleStartDemo}>
-            Run demo
+            Activity log
           </button>
           <div className={`music-control ${musicStatus === 'unavailable' ? 'is-unavailable' : ''}`}>
             <button
@@ -398,7 +593,7 @@ export default function App() {
               onClick={handleMusicToggle}
               aria-pressed={isMusicEnabled}
               disabled={musicStatus === 'unavailable'}
-              title={musicStatus === 'unavailable' ? 'Add /audio/orbital-ambient.mp3 to enable music' : 'Toggle ambient music'}
+              title={musicStatus === 'unavailable' ? 'Add the ambient music file to enable music' : 'Turn ambient music on or off'}
             >
               <span className="music-glyph" aria-hidden="true">♫</span>
               <span>{musicStatus === 'unavailable' ? 'Audio unavailable' : isMusicEnabled ? 'Music on' : 'Music off'}</span>
@@ -417,14 +612,27 @@ export default function App() {
               />
             </label>
           </div>
-        </div>
+        </div>}
       </header>
 
+      {experienceMode === 'welcome' && (
+        <section className="welcome-card" aria-label="Start exploring ORBITAL">
+          <span className="welcome-kicker">A SIMULATION OF SATELLITES WORKING TOGETHER</span>
+          <h2>See satellites work together.</h2>
+          <p>Watch satellites share a task and respond when an object passes nearby.</p>
+          <div className="welcome-actions">
+            <button type="button" className="start-demo-btn" onClick={handleStartDemo}>Start guided tour</button>
+            <button type="button" className="explore-btn" onClick={handleExplore}>Explore the scene</button>
+          </div>
+          <span className="welcome-footnote">Simulated events · Drag to turn · Scroll or pinch to zoom</span>
+        </section>
+      )}
+
       {activeDemoStep && (
-        <section className="demo-panel" aria-label="Guided demo" aria-live="polite">
+        <section className="demo-panel" aria-label="Guided tour" aria-live="polite">
           <div className="demo-heading">
             <span className="demo-step-count">
-              STEP {demoIndex + 1} / {DEMO_STEPS.length}
+              PART {demoIndex + 1} OF {DEMO_STEPS.length}
             </span>
             <strong>{activeDemoStep.label}</strong>
           </div>
@@ -434,43 +642,28 @@ export default function App() {
           <div className="demo-progress" aria-hidden="true">
             <span style={{ width: `${demoProgress}%` }} />
           </div>
-          <div className="demo-controls" role="group" aria-label="Demo playback controls">
-            <button
-              type="button"
-              className="ctrl-btn"
-              onClick={() => setIsPlaying((playing) => !playing)}
-            >
-              {isPlaying ? 'Pause' : 'Resume'}
-            </button>
-            <button type="button" className="ctrl-btn" onClick={handleSkipDemoStep}>
-              Skip
-            </button>
-            <button type="button" className="ctrl-btn" onClick={handleStartDemo}>
-              Reset demo
-            </button>
-          </div>
         </section>
       )}
 
-      {primaryAlert && (
+      {experienceMode === 'demo' && primaryAlert && (
         <button
           type="button"
           className="alert-banner"
           onClick={() => setSelectedId(primaryAlert.satelliteId)}
           aria-live="polite"
         >
-          <span className="alert-tag">Distance threshold</span>
+          <span className="alert-tag">Possible near miss</span>
           <span className="alert-text">
-            {primaryAlert.satelliteId} / {primaryAlert.debrisId} · min{' '}
-            {primaryAlert.distance.toFixed(3)} u (≤ {primaryAlert.threshold.toFixed(2)} u) · TCA{' '}
-            {primaryAlert.timeToClosestApproach.toFixed(1)}s
+            {displayId(primaryAlert.satelliteId)} near {displayId(primaryAlert.debrisId)} · closest predicted distance{' '}
+            {primaryAlert.distance.toFixed(2)} scene units · closest approach in{' '}
+            {primaryAlert.timeToClosestApproach.toFixed(1)} seconds
           </span>
         </button>
       )}
 
-      <aside className={`agent-panel ${isLogOpen ? 'is-open' : 'is-collapsed'}`} aria-label="Agent log and audit ledger">
+      {isLogOpen && <aside className="agent-panel is-open" aria-label="Coordination messages and action history">
         <div className="agent-panel-header">
-          <div className="tab-group" role="tablist" aria-label="Panel view">
+          <div className="tab-group" role="tablist" aria-label="Activity display">
             <button
               type="button"
               role="tab"
@@ -481,7 +674,7 @@ export default function App() {
                 setIsLogOpen(true);
               }}
             >
-              Log
+              Messages
             </button>
             <button
               type="button"
@@ -493,7 +686,7 @@ export default function App() {
                 setIsLogOpen(true);
               }}
             >
-              Ledger
+              Action history
             </button>
           </div>
           {panelTab === 'log' && negotiation && (
@@ -501,37 +694,46 @@ export default function App() {
               className={`neg-status neg-${negotiation.status.toLowerCase()}`}
             >
               {negotiation.status === 'AWARDED'
-                ? `${negotiation.taskId} → ${negotiation.winnerId}`
+                ? `${displayId(negotiation.taskId)} → ${displayId(negotiation.winnerId)}`
                 : negotiation.status === 'NO_BIDDER'
-                  ? 'No bidder'
-                  : 'Open'}
+                  ? 'No satellite available'
+                  : 'Waiting for offers'}
             </span>
+          )}
+          {panelTab === 'log' && (
+            <button
+              type="button"
+              className={`ctrl-btn ${agentState.partitioned ? 'ctrl-btn-alert' : ''}`}
+              onClick={handleTogglePartition}
+            >
+              {agentState.partitioned ? 'Restore communication' : 'Pause communication'}
+            </button>
           )}
           <button
             type="button"
             className="ctrl-btn panel-toggle"
             onClick={() => setIsLogOpen((open) => !open)}
           >
-            {isLogOpen ? 'Hide' : 'Open'}
+            {isLogOpen ? 'Hide activity' : 'Show activity'}
           </button>
         </div>
 
         {isLogOpen && panelTab === 'log' && (
           <>
-            <ul className="mission-list" aria-label="Observation missions">
+            <ul className="mission-list" aria-label="Observation tasks">
               {agentState.missions.map((mission) => {
                 const hasConflict = mission.provisionalClaims?.length > 0;
                 const claimOwners = mission.provisionalClaims?.map((c) => c.ownerId) ?? [];
                 return (
                   <li key={mission.id} className="mission-item">
-                    <span className="mission-id">{mission.id}</span>
-                    <span className="mission-prio">v{mission.version}</span>
+                    <span className="mission-id">{displayId(mission.id)}</span>
+                    <span className="mission-prio">Revision {mission.version}</span>
                     <span className={`mission-owner ${hasConflict ? 'owner-conflict' : ''}`}>
                       {hasConflict
-                        ? `${mission.ownerId} + ${claimOwners.join(', ')}`
+                        ? `${displayId(mission.ownerId)} + ${claimOwners.map(displayId).join(', ')}`
                         : mission.previousOwnerId
-                          ? `${mission.previousOwnerId} → ${mission.ownerId}`
-                          : mission.ownerId}
+                          ? `${displayId(mission.previousOwnerId)} → ${displayId(mission.ownerId)}`
+                          : displayId(mission.ownerId)}
                     </span>
                   </li>
                 );
@@ -540,7 +742,7 @@ export default function App() {
 
             <ol className="message-log" aria-live="polite">
               {agentState.messages.length === 0 ? (
-                <li className="log-empty">No negotiation messages yet</li>
+                <li className="log-empty">No coordination messages yet</li>
               ) : (
                 agentState.messages.map((msg) => {
                   const procedure = findProcedureForMessage(msg);
@@ -549,32 +751,32 @@ export default function App() {
                       <div className="log-meta">
                         <span className="log-time">{formatClock(msg.time)}</span>
                         <span className={`log-type type-${msg.type.toLowerCase()}`}>
-                          {msg.type}
+                          {MESSAGE_LABELS[msg.type] ?? msg.type.toLowerCase().replaceAll('_', ' ')}
                         </span>
                         <span className="log-route">
-                          {msg.from} → {msg.to}
+                          {displayId(msg.from)} → {displayId(msg.to)}
                         </span>
                       </div>
-                      <p className="log-reason">{msg.reason}</p>
+                      <p className="log-reason">{displayMessageReason(msg)}</p>
                       {procedure &&
                         (procedure.notFound ? (
-                          <span className="log-source-empty">{procedure.message}</span>
+                          <span className="log-source-empty">No related explanation is available.</span>
                         ) : (
                           <div className="log-actions">
                             <button
                               type="button"
                               className="log-source-btn"
-                              onClick={() => setSelectedProcedure(procedure)}
+                              onClick={() => setSelectedProcedure(displayProcedure(procedure))}
                             >
-                              {procedure.docId} · {procedure.section}
+                              Related: {displayProcedure(procedure).section}
                             </button>
                             <button
                               type="button"
                               className="log-explain-btn"
-                              onClick={() => handleExplain(msg, procedure)}
+                              onClick={() => handleExplain(msg, displayProcedure(procedure))}
                               disabled={explainLoadingId === `${msg.id}:${msg.type}`}
                             >
-                              {explainCache[`${msg.id}:${msg.type}`] ? 'Explanation' : 'Explain'}
+                              {explainCache[`${msg.id}:${msg.type}`] ? 'View explanation' : 'Explain this message'}
                             </button>
                           </div>
                         ))}
@@ -584,12 +786,12 @@ export default function App() {
               )}
             </ol>
             <p className="agent-sub">
-              Contract Net · Simplified simulated manoeuvres
+              Task offers · Simulated orbit changes
               {manoeuvre
                 ? ` · ${
                     manoeuvre.status === 'NO_SAFE_MANOEUVRE'
-                      ? 'No safe manoeuvre'
-                      : `${manoeuvre.selected?.id} ${manoeuvre.threatCleared ? 'cleared threat' : 'applied'}`
+                      ? 'No safe orbit change found'
+                      : manoeuvre.threatCleared ? 'Close-pass warning cleared' : 'Orbit change made'
                   }`
                 : ''}
             </p>
@@ -600,16 +802,16 @@ export default function App() {
           <div className="ledger-view">
             <div className="ledger-actions">
               <button type="button" className="ctrl-btn" onClick={handleVerifyLedger}>
-                Verify
+                Check records
               </button>
               <button type="button" className="ctrl-btn" onClick={handleTamperDemo}>
-                Tamper copy
+                Test an altered copy
               </button>
             </div>
 
             {!cryptoAvailable ? (
               <p className="ledger-status ledger-fail">
-                Web Crypto API unavailable (requires HTTPS or localhost). Cannot verify signatures.
+                Secure browser checks are unavailable. Open this demo over a secure connection to check signatures.
               </p>
             ) : ledgerStatus ? (
               <p
@@ -618,16 +820,18 @@ export default function App() {
                 }`}
               >
                 {ledgerStatus.valid
-                  ? `Verified: ${ledgerStatus.reason}`
-                  : `FAILED: ${ledgerStatus.reason}`}
+                  ? ledgerStatus.results?.reduce((count, result) => count + result.entryCount, 0) > 0
+                    ? 'Check passed: the action records are intact.'
+                    : 'There are no signed action records to check yet.'
+                  : `Check failed: ${displayLedgerReason(ledgerStatus.reason)}`}
               </p>
             ) : (
-              <p className="ledger-status">Click Verify to check ECDSA signatures and hash links.</p>
+              <p className="ledger-status">Check the digital signatures and links between action records.</p>
             )}
 
-            <ol className="message-log" aria-label="Audit ledger entries">
+            <ol className="message-log" aria-label="Action history records">
               {ledgerEntries.length === 0 ? (
-                <li className="log-empty">No signed ledger entries yet</li>
+                <li className="log-empty">No signed action records yet</li>
               ) : (
                 ledgerEntries.map((entry) => {
                   const isFailed =
@@ -644,38 +848,37 @@ export default function App() {
                     >
                       <div className="log-meta">
                         <span className="log-time">
-                          {entry.actor} #{entry.seq}
+                          {displayId(entry.actor)}, record {entry.seq}
                         </span>
                         <span className={`log-type type-${entry.event.type.toLowerCase()}`}>
-                          {entry.event.type}
+                          {MESSAGE_LABELS[entry.event.type] ?? entry.event.type.toLowerCase().replaceAll('_', ' ')}
                         </span>
                         <span className="log-time">{formatClock(entry.timestamp)}</span>
-                        {isFailed && <span className="ledger-fail-tag">FAILED</span>}
+                        {isFailed && <span className="ledger-fail-tag">CHECK FAILED</span>}
                       </div>
                       <p className="log-reason">
-                        {entry.hash.slice(0, 12)}… · prev {entry.prevHash.slice(0, 8)}
-                        {entry.prevHash !== 'GENESIS' ? '…' : ''}
+                        Record fingerprint {entry.hash.slice(0, 12)}… · previous record {entry.prevHash === 'GENESIS' ? 'start of history' : `${entry.prevHash.slice(0, 8)}…`}
                       </p>
                     </li>
                   );
                 })
               )}
             </ol>
-            <p className="agent-sub">ECDSA P-256 · SHA-256 · In-memory demo keys</p>
+            <p className="agent-sub">Records are digitally signed for this demonstration and are not saved.</p>
           </div>
         )}
-      </aside>
+      </aside>}
 
       {selectedProcedure && (
-        <section className="proc-modal" role="dialog" aria-label="Procedure reference">
+        <section className="proc-modal" role="dialog" aria-label="Related explanation">
           <div className="proc-header">
-            <span className="proc-id">{selectedProcedure.docId}</span>
-            <span className="sim-label">SYNTHETIC</span>
+            <span className="proc-id">Related explanation</span>
+            <span className="sim-label">Simulated example</span>
             <button
               type="button"
               className="sat-close"
               onClick={() => setSelectedProcedure(null)}
-              aria-label="Close procedure"
+              aria-label="Close explanation"
             >
               ×
             </button>
@@ -684,37 +887,46 @@ export default function App() {
             {selectedProcedure.title} — {selectedProcedure.section}
           </p>
           {selectedProcedure.explain?.loading ? (
-            <p className="proc-status">Requesting explanation…</p>
+            <p className="proc-status">Preparing an explanation…</p>
           ) : selectedProcedure.explain?.available ? (
-            <p className="proc-explain">{selectedProcedure.explain.explanation}</p>
+            <p className="proc-explain">{displayExplanation(selectedProcedure.explain.explanation)}</p>
           ) : selectedProcedure.explain ? (
-            <p className="proc-status">{selectedProcedure.explain.message}</p>
+            <p className="proc-status">{selectedProcedure.explain.message
+              .replaceAll('LLM unavailable', 'Automatic explanation unavailable')
+              .replaceAll('LLM explanation rejected', 'Automatic explanation could not be used')
+              .replaceAll('showing retrieved procedure excerpt', 'showing the related explanation')
+              .replaceAll('no procedure context supplied', 'no related procedure was found')
+              .replaceAll('API key not configured on server', 'the explanation service is not set up')
+              .replaceAll('network error', 'the explanation service could not be reached')
+              .replaceAll('API request failed', 'the explanation service did not respond')
+              .replaceAll('invalid API response', 'the explanation service returned an unreadable response')
+              .replaceAll('empty API response', 'the explanation service returned no answer')
+              .replaceAll('unsupported citation', 'the answer referred to an unrelated procedure')}</p>
           ) : null}
           <p className="proc-excerpt">{selectedProcedure.excerpt}</p>
           <p className="agent-sub">
-            Local BM25 match (score {selectedProcedure.score}) · Read-only
-            {selectedProcedure.explain?.available ? ` · ${selectedProcedure.explain.model}` : ''}
+            Related procedure · For reference only
           </p>
         </section>
       )}
 
       <footer className="hud-bottom">
         {selectedSatellite ? (
-          <section className="sat-readout" aria-live="polite" aria-label="Selected satellite state">
+          <section className="sat-readout" aria-live="polite" aria-label="Selected satellite details">
             <div className="sat-readout-row">
-              <span className="sat-id">{selectedSatellite.id}</span>
+              <span className="sat-id">{displayId(selectedSatellite.id)}</span>
               <span
                 className={`status-badge ${
                   selectedSatellite.status === 'Alert' ? 'status-alert' : 'status-nominal'
                 }`}
               >
-                {selectedSatellite.status}
+                {selectedSatellite.status === 'Alert' ? 'Possible near miss' : 'No close pass predicted'}
               </span>
               <button
                 type="button"
                 className="sat-close"
                 onClick={() => setSelectedId(null)}
-                aria-label="Clear selection"
+                aria-label="Close satellite details"
               >
                 ×
               </button>
@@ -723,43 +935,43 @@ export default function App() {
             <dl className="sat-grid">
               <div>
                 <dt>Mission</dt>
-                <dd>{selectedSatellite.mission}</dd>
+                <dd>{displayMissionName(selectedSatellite.mission)}</dd>
               </div>
               <div>
-                <dt>Plane</dt>
+                <dt>Orbit group</dt>
                 <dd>
-                  {selectedSatellite.planeName} · Grp {getSatelliteGroup(selectedSatellite.id)}
+                  {selectedSatellite.planeName.replace('Plane', 'Orbit group')} · {getSatelliteGroup(selectedSatellite.id) === 'A' ? 'First communication group' : 'Second communication group'}
                 </dd>
               </div>
               <div>
-                <dt>Fuel</dt>
+                <dt>Fuel available</dt>
                 <dd>{selectedSatellite.fuel}%</dd>
               </div>
               <div>
-                <dt>Battery</dt>
+                <dt>Battery charge</dt>
                 <dd>{selectedSatellite.battery}%</dd>
               </div>
               {selectedMissions.length > 0 && (
                 <div className="sat-grid-wide">
-                  <dt>Obs Tasks</dt>
+                  <dt>Observation tasks</dt>
                   <dd>
-                    {selectedMissions.map((m) => `${m.id} (${m.priority})`).join(', ')}
+                    {selectedMissions.map((m) => `${displayId(m.id)} (${m.priority} priority)`).join(', ')}
                   </dd>
                 </div>
               )}
               <div className="sat-grid-wide">
-                <dt>Position (u)</dt>
+                <dt>Position (illustrative scene units)</dt>
                 <dd>{formatVec(selectedSatellite.position)}</dd>
               </div>
               <div className="sat-grid-wide">
-                <dt>Velocity (u/s)</dt>
+                <dt>Direction and speed (scene units per second)</dt>
                 <dd>{formatVec(selectedSatellite.velocity)}</dd>
               </div>
             </dl>
-            <p className="sat-sub">Simulated state · circular orbit</p>
+            <p className="sat-sub">Simulated status · follows a circular path around Earth</p>
           </section>
         ) : (
-          <p className="hud-hint">Drag to rotate · Scroll or pinch to zoom · Tap a satellite</p>
+          <p className="hud-hint">Drag to look around · Scroll or pinch to zoom · Select a satellite for details</p>
         )}
       </footer>
     </div>

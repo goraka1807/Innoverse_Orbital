@@ -259,6 +259,7 @@ export default function OrbitalScene({
   resetToken,
   simOverrides,
   partitioned,
+  presentation,
   onSelect,
   onSnapshot,
 }) {
@@ -267,6 +268,9 @@ export default function OrbitalScene({
   const isPlayingRef = useRef(isPlaying);
   const simOverridesRef = useRef(simOverrides);
   const partitionedRef = useRef(Boolean(partitioned));
+  const presentationRef = useRef(presentation);
+  const focusEnabledRef = useRef(true);
+  const focusKeyRef = useRef(presentation?.focusKey ?? '');
   const simTimeRef = useRef(0);
   const lastUiSyncRef = useRef(-Infinity);
   const onSelectRef = useRef(onSelect);
@@ -291,6 +295,15 @@ export default function OrbitalScene({
   useEffect(() => {
     partitionedRef.current = Boolean(partitioned);
   }, [partitioned]);
+
+  useEffect(() => {
+    presentationRef.current = presentation;
+    const nextFocusKey = presentation?.focusKey ?? '';
+    if (focusKeyRef.current !== nextFocusKey) {
+      focusKeyRef.current = nextFocusKey;
+      focusEnabledRef.current = true;
+    }
+  }, [presentation]);
 
   useEffect(() => {
     constellationRef.current?.setSelected(selectedId);
@@ -623,6 +636,7 @@ export default function OrbitalScene({
     }
 
     function handlePointerDown(event) {
+      focusEnabledRef.current = false;
       downX = event.clientX;
       downY = event.clientY;
     }
@@ -675,7 +689,24 @@ export default function OrbitalScene({
       const snapshot = getSimulationSnapshot(simTime, simOverridesRef.current);
 
       earthRoot.rotation.y = simTime * 0.035;
-      constellation.applySnapshot(snapshot, camera, partitionedRef.current);
+      constellation.applySnapshot(snapshot, camera, partitionedRef.current, presentationRef.current);
+
+      const focusIds = presentationRef.current?.focusIds ?? [];
+      if (focusEnabledRef.current && focusIds.length > 0) {
+        const target = new THREE.Vector3();
+        let targetCount = 0;
+        for (const id of focusIds) {
+          const body = snapshot.satellites.find((item) => item.id === id)
+            ?? snapshot.debris.find((item) => item.id === id);
+          if (!body) continue;
+          target.add(new THREE.Vector3(body.position.x, body.position.y, body.position.z));
+          targetCount += 1;
+        }
+        if (targetCount > 0) {
+          target.multiplyScalar(1 / targetCount);
+          controls.target.lerp(target, 1 - Math.exp(-dt * 1.7));
+        }
+      }
 
       // Sync React HUD at ~10 Hz
       if (now - lastUiSyncRef.current >= 100) {
@@ -778,7 +809,7 @@ export default function OrbitalScene({
     <div
       ref={containerRef}
       className="scene-container"
-      aria-label="Interactive 3D Earth and simulated satellite constellation"
+      aria-label="Interactive three-dimensional view of Earth and its simulated satellites"
     />
   );
 }

@@ -69,7 +69,9 @@ export function buildExplainPrompt(event, procedures) {
     .join('\n\n');
 
   return [
-    'You are explaining a single simulated satellite event briefly and factually.',
+    'You are explaining a single simulated satellite event briefly and factually to someone with no space or engineering background.',
+    'Use everyday words, explain what happened and why, and avoid abbreviations, codes, and technical terms unless you explain them.',
+    'Say "scene units" for u, "orbit change" instead of manoeuvre, and describe IDs as satellite or debris object numbers.',
     'Use ONLY the event details and the synthetic procedure excerpts supplied below.',
     `Write at most 2 concise sentences. Cite ONLY from these document IDs: ${allowedIds}.`,
     'Do not cite any other standard, agency, or document ID.',
@@ -77,7 +79,7 @@ export function buildExplainPrompt(event, procedures) {
     'EVENT:',
     `Type: ${event.type}`,
     `Route: ${event.from} -> ${event.to}`,
-    `Time: T+${Number(event.time ?? 0).toFixed(1)}s`,
+    `Simulation time: ${Number(event.time ?? 0).toFixed(1)} seconds`,
     `Details: ${event.reason ?? ''}`,
     '',
     'PROCEDURES:',

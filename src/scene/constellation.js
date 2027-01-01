@@ -15,8 +15,8 @@ const ORBIT_COLOR_DEFAULT = 0x3b5169;
 const ORBIT_COLOR_ACTIVE = 0x7cb0e0;
 const ORBIT_COLOR_ALERT = 0xd9903d;
 
-const DEBRIS_COLOR_DEFAULT = 0x8a95a3;
-const DEBRIS_COLOR_ALERT = 0xe09640;
+const DEBRIS_COLOR_DEFAULT = 0xe33f55;
+const DEBRIS_COLOR_ALERT = 0xff6875;
 
 const LINK_COLOR_CONNECTED = 0x456b91;
 const LINK_COLOR_GROUP_A = 0x5c94c7;
@@ -188,6 +188,11 @@ export function createConstellation() {
   selectionRing.visible = false;
   group.add(selectionRing);
 
+  const peerRing = new THREE.Mesh(ringGeometry, selectionRingMaterial);
+  peerRing.scale.setScalar(0.82);
+  peerRing.visible = false;
+  group.add(peerRing);
+
   const alertRingMaterial = new THREE.MeshBasicMaterial({
     color: ORBIT_COLOR_ALERT,
     side: THREE.DoubleSide,
@@ -202,6 +207,38 @@ export function createConstellation() {
   debAlertRing.scale.setScalar(0.85);
   debAlertRing.visible = false;
   group.add(debAlertRing);
+
+  const focusDebrisMaterial = new THREE.MeshBasicMaterial({
+    color: 0x8de8ff,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const focusDebrisRing = new THREE.Mesh(ringGeometry, focusDebrisMaterial);
+  focusDebrisRing.scale.setScalar(0.9);
+  focusDebrisRing.visible = false;
+  group.add(focusDebrisRing);
+
+  const warningMaterial = new THREE.MeshBasicMaterial({
+    color: 0xff334f,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.95,
+  });
+  const warningRing = new THREE.Mesh(ringGeometry, warningMaterial);
+  warningRing.scale.setScalar(0.68);
+  warningRing.visible = false;
+  group.add(warningRing);
+  const warningMarkerGeometry = new THREE.SphereGeometry(0.055, 12, 12);
+  const warningMarkerMaterial = new THREE.MeshBasicMaterial({
+    color: 0xff334f,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+  });
+  const warningMarker = new THREE.Mesh(warningMarkerGeometry, warningMarkerMaterial);
+  warningMarker.visible = false;
+  group.add(warningMarker);
 
   // Build visible satellite plane rings
   PLANES.forEach((plane) => {
@@ -259,6 +296,8 @@ export function createConstellation() {
       color: DEBRIS_COLOR_DEFAULT,
       roughness: 0.55,
       metalness: 0.25,
+      emissive: 0x520712,
+      emissiveIntensity: 0.42,
     });
     const marker = new THREE.Mesh(debrisGeometry, material);
     group.add(marker);
@@ -278,13 +317,29 @@ export function createConstellation() {
   const linkGeometry = new THREE.BufferGeometry();
   linkGeometry.setAttribute('position', new THREE.BufferAttribute(linkPositions, 3));
   linkGeometry.setAttribute('color', new THREE.BufferAttribute(linkColors, 3));
-  const linkMaterial = new THREE.LineBasicMaterial({
+  const linkMaterial = new THREE.LineDashedMaterial({
     vertexColors: true,
     transparent: true,
-    opacity: 0.38,
+    opacity: 0.48,
+    dashSize: 0.055,
+    gapSize: 0.045,
+  });
+  const dashedLinkMaterial = new THREE.LineDashedMaterial({
+    color: 0x9beaff,
+    transparent: true,
+    opacity: 0.82,
+    dashSize: 0.07,
+    gapSize: 0.045,
+    depthWrite: false,
   });
   const linkLines = new THREE.LineSegments(linkGeometry, linkMaterial);
   group.add(linkLines);
+  const highlightPositions = new Float32Array(maxLinks * 6);
+  const highlightGeometry = new THREE.BufferGeometry();
+  highlightGeometry.setAttribute('position', new THREE.BufferAttribute(highlightPositions, 3));
+  const highlightLines = new THREE.LineSegments(highlightGeometry, dashedLinkMaterial);
+  highlightLines.renderOrder = 2;
+  group.add(highlightLines);
 
   const tmpColor = new THREE.Color();
   const orbitalVelocity = new THREE.Vector3();
@@ -314,10 +369,11 @@ export function createConstellation() {
     selectionRing.visible = activeId !== null;
   }
 
-  function applySnapshot(snapshot, camera, partitioned = false) {
+  function applySnapshot(snapshot, camera, partitioned = false, presentation = {}) {
     let activePlaneIndex = -1;
     let firstAlertSat = null;
     let firstAlertDeb = null;
+    let highlightedPeer = null;
 
     for (const satState of snapshot.satellites) {
       const entry = satellites.get(satState.id);
@@ -343,6 +399,9 @@ export function createConstellation() {
         selectionRing.position.copy(entry.anchor.position);
         selectionRing.quaternion.copy(camera.quaternion);
       }
+      if (!highlightedPeer && presentation.highlightSatelliteIds?.includes(satState.id) && !isSelected) {
+        highlightedPeer = entry.anchor;
+      }
     }
 
     satelliteBatches.forEach(({ instances }) => {
@@ -354,6 +413,13 @@ export function createConstellation() {
       });
       instances.instanceMatrix.needsUpdate = true;
     });
+
+    peerRing.visible = Boolean(highlightedPeer);
+    if (highlightedPeer) {
+      peerRing.position.copy(highlightedPeer.position);
+      peerRing.quaternion.copy(camera.quaternion);
+      peerRing.material.opacity = 0.68 + Math.sin(snapshot.simTime * 3.2) * 0.18;
+    }
 
     orbitLines.forEach((line, idx) => {
       const isHighlighted = idx === activePlaneIndex;
@@ -380,12 +446,15 @@ export function createConstellation() {
       line.material.opacity = isThreatened ? 0.55 : 0.14;
     });
 
-    if (firstAlertSat) {
+    const displayedAlertSat = firstAlertSat ?? (presentation.showThreatCue
+      ? snapshot.satellites.find((satellite) => satellite.id === presentation.threatSatelliteId)
+      : null);
+    if (displayedAlertSat) {
       satAlertRing.visible = true;
       satAlertRing.position.set(
-        firstAlertSat.position.x,
-        firstAlertSat.position.y,
-        firstAlertSat.position.z
+        displayedAlertSat.position.x,
+        displayedAlertSat.position.y,
+        displayedAlertSat.position.z
       );
       satAlertRing.quaternion.copy(camera.quaternion);
     } else {
@@ -404,10 +473,47 @@ export function createConstellation() {
       debAlertRing.visible = false;
     }
 
+    const focusedDebrisId = presentation.focusIds?.find((id) => id.startsWith('DEB-'));
+    const focusedDebris = focusedDebrisId ? snapshot.debris.find((item) => item.id === focusedDebrisId) : null;
+    focusDebrisRing.visible = Boolean(focusedDebris);
+    if (focusedDebris) {
+      focusDebrisRing.position.set(
+        focusedDebris.position.x,
+        focusedDebris.position.y,
+        focusedDebris.position.z
+      );
+      focusDebrisRing.quaternion.copy(camera.quaternion);
+    }
+
+    const warningSatellite = presentation.warningSatelliteId
+      ? snapshot.satellites.find((item) => item.id === presentation.warningSatelliteId)
+      : null;
+    warningRing.visible = Boolean(warningSatellite);
+    warningMarker.visible = Boolean(warningSatellite);
+    if (warningSatellite) {
+      warningRing.position.set(
+        warningSatellite.position.x,
+        warningSatellite.position.y,
+        warningSatellite.position.z
+      );
+      warningRing.quaternion.copy(camera.quaternion);
+      const pulse = 0.9 + Math.sin(snapshot.simTime * 7) * 0.08;
+      warningRing.scale.setScalar(0.68 * pulse);
+      warningMarker.position.set(
+        warningSatellite.position.x,
+        warningSatellite.position.y + 0.22,
+        warningSatellite.position.z
+      );
+      warningMarker.material.opacity = 0.68 + Math.sin(snapshot.simTime * 7) * 0.25;
+    }
+
     // Update visible communication links
     const links = getCommunicationLinks(satIds, partitioned);
     const posAttr = linkGeometry.getAttribute('position');
     const colAttr = linkGeometry.getAttribute('color');
+    const activePositions = highlightGeometry.getAttribute('position');
+    const highlightedPairs = new Set((presentation.highlightLinks ?? []).map((pair) => pair.slice().sort().join('|')));
+    let highlightedCount = 0;
     const count = Math.min(links.length, maxLinks);
     for (let i = 0; i < count; i++) {
       const link = links[i];
@@ -425,10 +531,22 @@ export function createConstellation() {
       tmpColor.setHex(hex);
       colAttr.setXYZ(i * 2, tmpColor.r, tmpColor.g, tmpColor.b);
       colAttr.setXYZ(i * 2 + 1, tmpColor.r, tmpColor.g, tmpColor.b);
+
+      if (highlightedPairs.has([link.from, link.to].sort().join('|'))) {
+        const start = highlightedCount * 2;
+        activePositions.setXYZ(start, a.anchor.position.x, a.anchor.position.y, a.anchor.position.z);
+        activePositions.setXYZ(start + 1, b.anchor.position.x, b.anchor.position.y, b.anchor.position.z);
+        highlightedCount += 1;
+      }
     }
     linkGeometry.setDrawRange(0, count * 2);
+    highlightGeometry.setDrawRange(0, highlightedCount * 2);
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
+    activePositions.needsUpdate = true;
+    linkLines.computeLineDistances();
+    highlightLines.computeLineDistances();
+    dashedLinkMaterial.opacity = 0.66 + Math.sin(snapshot.simTime * 4.5) * 0.16;
   }
 
   function dispose() {
@@ -438,8 +556,14 @@ export function createConstellation() {
     ringGeometry.dispose();
     selectionRingMaterial.dispose();
     alertRingMaterial.dispose();
+    focusDebrisMaterial.dispose();
+    warningMaterial.dispose();
+    warningMarkerGeometry.dispose();
+    warningMarkerMaterial.dispose();
     linkGeometry.dispose();
     linkMaterial.dispose();
+    highlightGeometry.dispose();
+    dashedLinkMaterial.dispose();
     satelliteBatches.forEach(({ geometry, instances }) => {
       group.remove(instances);
       geometry.dispose();
