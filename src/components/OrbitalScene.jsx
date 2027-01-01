@@ -545,11 +545,11 @@ export default function OrbitalScene({
             }
           }
         });
-        sunAsset.position.set(3.9, 2.1, -7.5);
+        sunAsset.position.set(30.9, 20.1, -70.5);
 
         // Large cinematic Sun: approximately 3.1x Earth's physical diameter.
         // Keep the existing position so the composition remains familiar.
-        sunAsset.scale.setScalar(4.0);
+        sunAsset.scale.setScalar(32.0);
 
         scene.add(sunAsset);
       },

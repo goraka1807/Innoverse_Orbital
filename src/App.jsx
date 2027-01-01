@@ -30,9 +30,14 @@ export default function App() {
   const [tamperedEntry, setTamperedEntry] = useState(null);
   const [demoIndex, setDemoIndex] = useState(null);
   const [demoStepStartedAt, setDemoStepStartedAt] = useState(0);
+  const [isMusicEnabled, setIsMusicEnabled] = useState(false);
+  const [musicVolume, setMusicVolume] = useState(0.35);
+  const [musicStatus, setMusicStatus] = useState('muted');
 
   const coordinatorRef = useRef(null);
   const appliedDemoStepRef = useRef(null);
+  const audioRef = useRef(null);
+  const audioFadeFrameRef = useRef(0);
   if (!coordinatorRef.current) {
     coordinatorRef.current = createAgentCoordinator();
   }
@@ -41,6 +46,74 @@ export default function App() {
   const [agentState, setAgentState] = useState(() =>
     coordinatorRef.current.step(getSimulationSnapshot(0))
   );
+
+  useEffect(() => {
+    const audio = new Audio('/audio/orbital-ambient.mp3');
+    audio.loop = true;
+    audio.preload = 'none';
+    const handleAudioError = () => {
+      setIsMusicEnabled(false);
+      setMusicStatus('unavailable');
+    };
+    audio.addEventListener('error', handleAudioError);
+    audioRef.current = audio;
+
+    return () => {
+      cancelAnimationFrame(audioFadeFrameRef.current);
+      audio.removeEventListener('error', handleAudioError);
+      audio.pause();
+      audioRef.current = null;
+    };
+  }, []);
+
+  const fadeMusicTo = useCallback((audio, targetVolume, onComplete) => {
+    cancelAnimationFrame(audioFadeFrameRef.current);
+    const startVolume = audio.volume;
+    const startTime = performance.now();
+    const fadeDuration = 900;
+    const step = (now) => {
+      const progress = Math.min((now - startTime) / fadeDuration, 1);
+      const easedProgress = progress * progress * (3 - 2 * progress);
+      audio.volume = startVolume + (targetVolume - startVolume) * easedProgress;
+      if (progress < 1) {
+        audioFadeFrameRef.current = requestAnimationFrame(step);
+      } else {
+        onComplete?.();
+      }
+    };
+    audioFadeFrameRef.current = requestAnimationFrame(step);
+  }, []);
+
+  const handleMusicToggle = useCallback(async () => {
+    const audio = audioRef.current;
+    if (!audio || musicStatus === 'unavailable') return;
+
+    if (isMusicEnabled) {
+      setIsMusicEnabled(false);
+      setMusicStatus('muted');
+      fadeMusicTo(audio, 0, () => audio.pause());
+      return;
+    }
+
+    try {
+      audio.volume = 0;
+      await audio.play();
+      setIsMusicEnabled(true);
+      setMusicStatus('playing');
+      fadeMusicTo(audio, musicVolume);
+    } catch {
+      setIsMusicEnabled(false);
+      setMusicStatus('unavailable');
+    }
+  }, [fadeMusicTo, isMusicEnabled, musicStatus, musicVolume]);
+
+  const handleMusicVolumeChange = useCallback((event) => {
+    const nextVolume = Number(event.target.value);
+    setMusicVolume(nextVolume);
+    if (isMusicEnabled && audioRef.current) {
+      audioRef.current.volume = nextVolume;
+    }
+  }, [isMusicEnabled]);
 
   useEffect(() => {
     const closePanelOnMobile = () => {
@@ -318,6 +391,32 @@ export default function App() {
           <button type="button" className="ctrl-btn demo-run-btn" onClick={handleStartDemo}>
             Run demo
           </button>
+          <div className={`music-control ${musicStatus === 'unavailable' ? 'is-unavailable' : ''}`}>
+            <button
+              type="button"
+              className={`ctrl-btn music-toggle ${isMusicEnabled ? 'is-playing' : ''}`}
+              onClick={handleMusicToggle}
+              aria-pressed={isMusicEnabled}
+              disabled={musicStatus === 'unavailable'}
+              title={musicStatus === 'unavailable' ? 'Add /audio/orbital-ambient.mp3 to enable music' : 'Toggle ambient music'}
+            >
+              <span className="music-glyph" aria-hidden="true">♫</span>
+              <span>{musicStatus === 'unavailable' ? 'Audio unavailable' : isMusicEnabled ? 'Music on' : 'Music off'}</span>
+            </button>
+            <label className="volume-control" aria-label="Ambient music volume">
+              <span className="volume-icon" aria-hidden="true">◖</span>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value={musicVolume}
+                onChange={handleMusicVolumeChange}
+                disabled={musicStatus === 'unavailable'}
+                aria-label="Music volume"
+              />
+            </label>
+          </div>
         </div>
       </header>
 
