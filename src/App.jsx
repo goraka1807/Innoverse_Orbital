@@ -519,19 +519,44 @@ export default function App() {
         : activeDemoStep?.id === 'communication'
           ? [announcement?.from].filter(Boolean)
           : [];
-  const broadcastLinks = activeDemoStep?.id === 'communication' || activeDemoStep?.id === 'negotiation'
+  const communicationDemoActive = activeDemoStep?.id === 'communication' || activeDemoStep?.id === 'negotiation';
+  const communicationLinks = communicationDemoActive
     ? getCommunicationLinks(snapshot.satellites.map((satellite) => satellite.id), agentState.partitioned)
-        .filter((link) => link.from === announcement?.from || link.to === announcement?.from)
-        .map((link) => [link.from, link.to])
+    : [];
+  const negotiationReplies = [
+    ...(agentState.negotiation?.bids ?? []),
+    ...(agentState.negotiation?.rejections ?? []),
+  ].sort((a, b) => a.time - b.time || a.from.localeCompare(b.from));
+  const actualCommunicationPeer = activeDemoStep?.id === 'negotiation'
+    && agentState.negotiation?.status === 'AWARDED'
+    ? agentState.negotiation.winnerId
+    : negotiationReplies[0]?.from;
+  const firstConnectedPeer = communicationLinks.find(
+    (link) => link.from === announcement?.from || link.to === announcement?.from
+  );
+  const communicationPeerId = actualCommunicationPeer
+    ?? (firstConnectedPeer
+      ? firstConnectedPeer.from === announcement?.from
+        ? firstConnectedPeer.to
+        : firstConnectedPeer.from
+      : null);
+  const communicationBubbleIds = communicationDemoActive && announcement?.from && communicationPeerId
+    && communicationPeerId !== announcement.from
+    ? [announcement.from, communicationPeerId]
+    : [];
+  const communicationLinksToHighlight = communicationBubbleIds.length === 2
+    ? [[communicationBubbleIds[0], communicationBubbleIds[1]]]
     : [];
   const rejectedManoeuvres = manoeuvre?.evaluations?.some((evaluation) => !evaluation.verdict.approved);
   const scenePresentation = {
     focusKey: activeDemoStep?.id ?? '',
+    guidedDemo: Boolean(activeDemoStep),
     focusIds: demoFocusIds,
     highlightSatelliteIds: activeDemoStep?.id === 'negotiation'
       ? [negotiation?.initiatorId, negotiation?.winnerId].filter(Boolean)
       : demoFocusIds.filter((id) => id.startsWith('SAT-')),
-    highlightLinks: broadcastLinks,
+    highlightLinks: communicationLinksToHighlight,
+    communicationBubbleIds,
     warningSatelliteId: activeDemoStep?.id === 'manoeuvres' && rejectedManoeuvres
       ? manoeuvre?.satelliteId
       : null,

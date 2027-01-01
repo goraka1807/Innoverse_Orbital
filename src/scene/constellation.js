@@ -34,6 +34,49 @@ function createSeededRandom(seed) {
   };
 }
 
+function createCommunicationBubbleTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.shadowColor = 'rgba(88, 224, 255, 0.9)';
+  context.shadowBlur = 18;
+  context.fillStyle = 'rgba(8, 32, 48, 0.88)';
+  context.strokeStyle = 'rgba(170, 246, 255, 0.98)';
+  context.lineWidth = 6;
+  context.lineJoin = 'round';
+  context.beginPath();
+  context.moveTo(28, 22);
+  context.quadraticCurveTo(18, 22, 18, 34);
+  context.lineTo(18, 77);
+  context.quadraticCurveTo(18, 89, 30, 89);
+  context.lineTo(42, 89);
+  context.lineTo(35, 105);
+  context.quadraticCurveTo(33, 111, 39, 108);
+  context.lineTo(62, 89);
+  context.lineTo(98, 89);
+  context.quadraticCurveTo(110, 89, 110, 77);
+  context.lineTo(110, 34);
+  context.quadraticCurveTo(110, 22, 98, 22);
+  context.closePath();
+  context.fill();
+  context.stroke();
+  context.shadowBlur = 8;
+  context.fillStyle = '#baf8ff';
+  for (const x of [43, 64, 85]) {
+    context.beginPath();
+    context.arc(x, 56, 5, 0, Math.PI * 2);
+    context.fill();
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  return texture;
+}
+
 function buildOrbitLine(radius, inclinationDeg, raanDeg, color, opacity) {
   const inclinationRad = THREE.MathUtils.degToRad(inclinationDeg);
   const raanRad = THREE.MathUtils.degToRad(raanDeg);
@@ -280,6 +323,14 @@ export function createConstellation() {
   warningMarker.visible = false;
   group.add(warningMarker);
 
+  const communicationBubbleTexture = createCommunicationBubbleTexture();
+  const communicationBubbles = new Map();
+  const communicationBubbleUp = new THREE.Vector3();
+  let activeCommunicationBubbleIds = new Set();
+  let activeCommunicationPairs = [];
+  let communicationFxOpacity = 0;
+  let lastCommunicationFxTime = performance.now();
+
   // Build visible satellite plane rings
   PLANES.forEach((plane) => {
     const line = buildOrbitLine(
@@ -318,6 +369,22 @@ export function createConstellation() {
     const entry = { config: cfg, anchor, hitMesh, slot };
     satellites.set(cfg.id, entry);
     satelliteEntries.push(entry);
+
+    const bubbleMaterial = new THREE.SpriteMaterial({
+      map: communicationBubbleTexture,
+      color: 0xc3f7ff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const bubble = new THREE.Sprite(bubbleMaterial);
+    bubble.name = `${cfg.id} guided communication bubble`;
+    bubble.scale.set(0.15, 0.15, 1);
+    bubble.visible = false;
+    bubble.renderOrder = 4;
+    group.add(bubble);
+    communicationBubbles.set(cfg.id, { sprite: bubble, material: bubbleMaterial });
   });
 
   // Build lightweight fallback markers. They remain hidden when the GLB loads.
@@ -466,6 +533,27 @@ export function createConstellation() {
   }
 
   function applySnapshot(snapshot, camera, partitioned = false, presentation = {}) {
+    const requestedBubbleIds = presentation.guidedDemo
+      ? (presentation.communicationBubbleIds ?? []).filter((id) => satellites.has(id))
+      : [];
+    const requestedPairs = presentation.guidedDemo ? (presentation.highlightLinks ?? []) : [];
+    const hasCommunicationEvent = requestedBubbleIds.length >= 2 && requestedPairs.length > 0;
+    if (hasCommunicationEvent) {
+      activeCommunicationBubbleIds = new Set(requestedBubbleIds);
+      activeCommunicationPairs = requestedPairs;
+    }
+
+    const now = performance.now();
+    const elapsed = Math.min((now - lastCommunicationFxTime) / 1000, 0.1);
+    lastCommunicationFxTime = now;
+    const fadeTarget = hasCommunicationEvent ? 1 : 0;
+    communicationFxOpacity += (fadeTarget - communicationFxOpacity) * (1 - Math.exp(-elapsed / 0.16));
+    if (!hasCommunicationEvent && communicationFxOpacity < 0.005) {
+      communicationFxOpacity = 0;
+      activeCommunicationBubbleIds = new Set();
+      activeCommunicationPairs = [];
+    }
+
     let activePlaneIndex = -1;
     let firstAlertSat = null;
     let firstAlertDeb = null;
@@ -499,6 +587,18 @@ export function createConstellation() {
         highlightedPeer = entry.anchor;
       }
     }
+
+    communicationBubbleUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+    communicationBubbles.forEach(({ sprite, material }, id) => {
+      const anchor = satellites.get(id)?.anchor;
+      const opacity = activeCommunicationBubbleIds.has(id) ? communicationFxOpacity : 0;
+      if (anchor) {
+        sprite.position.copy(anchor.position).addScaledVector(communicationBubbleUp, 0.2);
+      }
+      sprite.quaternion.copy(camera.quaternion);
+      material.opacity = opacity;
+      sprite.visible = opacity > 0.005;
+    });
 
     satelliteBatches.forEach(({ instances }) => {
       satelliteEntries.forEach((entry) => {
@@ -613,7 +713,6 @@ export function createConstellation() {
     const posAttr = linkGeometry.getAttribute('position');
     const colAttr = linkGeometry.getAttribute('color');
     const activePositions = highlightGeometry.getAttribute('position');
-    const highlightedPairs = new Set((presentation.highlightLinks ?? []).map((pair) => pair.slice().sort().join('|')));
     let highlightedCount = 0;
     const count = Math.min(links.length, maxLinks);
     for (let i = 0; i < count; i++) {
@@ -633,12 +732,16 @@ export function createConstellation() {
       colAttr.setXYZ(i * 2, tmpColor.r, tmpColor.g, tmpColor.b);
       colAttr.setXYZ(i * 2 + 1, tmpColor.r, tmpColor.g, tmpColor.b);
 
-      if (highlightedPairs.has([link.from, link.to].sort().join('|'))) {
-        const start = highlightedCount * 2;
-        activePositions.setXYZ(start, a.anchor.position.x, a.anchor.position.y, a.anchor.position.z);
-        activePositions.setXYZ(start + 1, b.anchor.position.x, b.anchor.position.y, b.anchor.position.z);
-        highlightedCount += 1;
-      }
+    }
+    for (const [fromId, toId] of activeCommunicationPairs) {
+      if (highlightedCount >= maxLinks) break;
+      const from = satellites.get(fromId)?.anchor;
+      const to = satellites.get(toId)?.anchor;
+      if (!from || !to) continue;
+      const start = highlightedCount * 2;
+      activePositions.setXYZ(start, from.position.x, from.position.y, from.position.z);
+      activePositions.setXYZ(start + 1, to.position.x, to.position.y, to.position.z);
+      highlightedCount += 1;
     }
     linkGeometry.setDrawRange(0, count * 2);
     highlightGeometry.setDrawRange(0, highlightedCount * 2);
@@ -647,7 +750,7 @@ export function createConstellation() {
     activePositions.needsUpdate = true;
     linkLines.computeLineDistances();
     highlightLines.computeLineDistances();
-    dashedLinkMaterial.opacity = 0.66 + Math.sin(snapshot.simTime * 4.5) * 0.16;
+    dashedLinkMaterial.opacity = (0.66 + Math.sin(snapshot.simTime * 4.5) * 0.16) * communicationFxOpacity;
   }
 
   function dispose() {
@@ -661,6 +764,11 @@ export function createConstellation() {
     warningMaterial.dispose();
     warningMarkerGeometry.dispose();
     warningMarkerMaterial.dispose();
+    communicationBubbles.forEach(({ sprite, material }) => {
+      group.remove(sprite);
+      material.dispose();
+    });
+    communicationBubbleTexture.dispose();
     linkGeometry.dispose();
     linkMaterial.dispose();
     highlightGeometry.dispose();

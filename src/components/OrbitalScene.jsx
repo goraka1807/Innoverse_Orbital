@@ -12,7 +12,7 @@ import { getSimulationSnapshot } from '../sim/simulation.js';
 
 const EARTH_ASSET_URL = new URL('../../assests/blender/glb/orbital_earth_final.glb', import.meta.url).href;
 const SATELLITE_ASSET_URL = new URL('../../assests/blender/glb/satellite.glb', import.meta.url).href;
-const DEBRIS_ASSET_URL = new URL('../../assests/blender/glb/orbital_debris.glb', import.meta.url).href;
+const DEBRIS_ASSET_URL = new URL('../../assests/blender/glb/debris.glb', import.meta.url).href;
 const SUN_ASSET_URL = new URL('../../sun_model/glb/sun_model.glb', import.meta.url).href;
 
 function disposeModelResources(root) {
