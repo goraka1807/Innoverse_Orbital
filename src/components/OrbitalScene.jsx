@@ -12,6 +12,7 @@ import { getSimulationSnapshot } from '../sim/simulation.js';
 
 const EARTH_ASSET_URL = new URL('../../assests/blender/glb/orbital_earth_final.glb', import.meta.url).href;
 const SATELLITE_ASSET_URL = new URL('../../assests/blender/glb/satellite.glb', import.meta.url).href;
+const SUN_ASSET_URL = new URL('../../sun_model/glb/sun_model.glb', import.meta.url).href;
 
 function disposeModelResources(root) {
   const geometries = new Set();
@@ -496,6 +497,55 @@ export default function OrbitalScene({
       (error) => console.error('[ORBITAL] Failed to load Earth GLB:', error)
     );
 
+    // Keep the imported Sun separate from Earth, satellites, and the existing
+    // directional sunlight. Its position sits in the default camera's view.
+    let sunAsset = null;
+    const sunLoader = new GLTFLoader();
+    sunLoader.load(
+      SUN_ASSET_URL,
+      (gltf) => {
+        if (disposed) {
+          disposeModelResources(gltf.scene);
+          return;
+        }
+        sunAsset = gltf.scene;
+        sunAsset.name = 'ORBITAL_SUN_GLTF_Instance';
+        sunAsset.traverse((object) => {
+          if (!object.isMesh) return;
+          // Ignore the unrelated default Blender Cube also present in this GLB.
+          if (!object.name.startsWith('ORBITAL_SUN_')) {
+            object.visible = false;
+            return;
+          }
+          object.castShadow = false;
+          object.receiveShadow = false;
+          for (const material of Array.isArray(object.material)
+            ? object.material
+            : object.material
+              ? [object.material]
+              : []) {
+            if (object.name.includes('Photosphere')) {
+              // Lift the warm packed emission without changing its texture or hue.
+              material.emissiveIntensity = 1.05;
+            } else if (object.name.includes('Corona')) {
+              // Keep the existing low-alpha shells luminous without hard opaque edges.
+              material.emissive.setRGB(1.0, 0.34, 0.055);
+              material.emissiveIntensity = 2.0;
+              material.opacity = object.name.includes('Inner') ? 0.045 : 0.018;
+              material.depthWrite = false;
+            }
+          }
+        });
+        sunAsset.position.set(3.9, 2.1, -7.5);
+        // GLB photosphere radius is 1.25 units; at 1.65x its scene radius is
+        // 2.06 units, ~30% larger than Earth's 1.59-unit presentation radius.
+        sunAsset.scale.setScalar(1.65);
+        scene.add(sunAsset);
+      },
+      undefined,
+      (error) => console.warn('[ORBITAL] Sun GLB unavailable; continuing without the 3D Sun:', error)
+    );
+
     // Constellation + debris driven by pure JS simulation
     const constellation = createConstellation();
     constellationRef.current = constellation;
@@ -703,6 +753,7 @@ export default function OrbitalScene({
       starMaterial.dispose();
       disposed = true;
       if (earthAsset) disposeModelResources(earthAsset);
+      if (sunAsset) disposeModelResources(sunAsset);
       if (satelliteAsset) disposeModelResources(satelliteAsset);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
