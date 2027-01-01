@@ -524,22 +524,33 @@ export default function OrbitalScene({
             : object.material
               ? [object.material]
               : []) {
+
             if (object.name.includes('Photosphere')) {
-              // Lift the warm packed emission without changing its texture or hue.
-              material.emissiveIntensity = 1.05;
+              // Stronger fiery solar surface while preserving original texture.
+              material.emissiveIntensity = 2.2;
+              material.needsUpdate = true;
+
             } else if (object.name.includes('Corona')) {
-              // Keep the existing low-alpha shells luminous without hard opaque edges.
-              material.emissive.setRGB(1.0, 0.34, 0.055);
-              material.emissiveIntensity = 2.0;
-              material.opacity = object.name.includes('Inner') ? 0.045 : 0.018;
+              // Rich orange-yellow solar corona.
+              material.emissive.setRGB(1.0, 0.38, 0.065);
+              material.emissiveIntensity = 3.0;
+
+              material.transparent = true;
+              material.opacity = object.name.includes('Inner')
+                ? 0.075
+                : 0.035;
+
               material.depthWrite = false;
+              material.needsUpdate = true;
             }
           }
         });
         sunAsset.position.set(3.9, 2.1, -7.5);
-        // GLB photosphere radius is 1.25 units; at 1.65x its scene radius is
-        // 2.06 units, ~30% larger than Earth's 1.59-unit presentation radius.
-        sunAsset.scale.setScalar(1.65);
+
+        // Large cinematic Sun: approximately 3.1x Earth's physical diameter.
+        // Keep the existing position so the composition remains familiar.
+        sunAsset.scale.setScalar(4.0);
+
         scene.add(sunAsset);
       },
       undefined,
