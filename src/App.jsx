@@ -6,6 +6,7 @@ import { getCommunicationLinks, getSatelliteGroup } from './sim/messageBus.js';
 import { findProcedureForMessage } from './sim/knowledge.js';
 import { isWebCryptoAvailable, tamperCopy } from './sim/ledger.js';
 import { DEMO_STEPS, getDemoStepCaption } from './sim/demo.js';
+import ambientMusicUrl from '../audio/orbital-ambient.mp3?url';
 
 function formatVec(vec) {
   return `X ${vec.x.toFixed(2)} · Y ${vec.y.toFixed(2)} · Z ${vec.z.toFixed(2)}`;
@@ -229,7 +230,7 @@ export default function App() {
   const announcement = [...agentState.messages].reverse().find((message) => message.type === 'ANNOUNCE');
 
   useEffect(() => {
-    const audio = new Audio('/audio/orbital-ambient.mp3');
+    const audio = new Audio(ambientMusicUrl);
     audio.loop = true;
     audio.preload = 'none';
     const handleAudioError = () => {
@@ -292,6 +293,7 @@ export default function App() {
     const nextVolume = Number(event.target.value);
     setMusicVolume(nextVolume);
     if (isMusicEnabled && audioRef.current) {
+      cancelAnimationFrame(audioFadeFrameRef.current);
       audioRef.current.volume = nextVolume;
     }
   }, [isMusicEnabled]);
@@ -584,12 +586,12 @@ export default function App() {
       />
 
       <header className={`hud-top ${experienceMode === 'welcome' ? 'hud-top-welcome' : ''}`}>
-        <div className="brand-group">
+        {experienceMode !== 'welcome' && <div className="brand-group">
           <div className="brand">
             <h1 className="brand-title">ORBITAL</h1>
             <span className="sim-label">Simulated data</span>
           </div>
-        </div>
+        </div>}
 
         {experienceMode !== 'welcome' && <div className="sim-controls" role="group" aria-label="Experience controls">
           <button type="button" className="ctrl-btn" onClick={() => setIsPlaying((playing) => !playing)}>
@@ -611,39 +613,13 @@ export default function App() {
           >
             Activity log
           </button>
-          <div className={`music-control ${musicStatus === 'unavailable' ? 'is-unavailable' : ''}`}>
-            <button
-              type="button"
-              className={`ctrl-btn music-toggle ${isMusicEnabled ? 'is-playing' : ''}`}
-              onClick={handleMusicToggle}
-              aria-pressed={isMusicEnabled}
-              disabled={musicStatus === 'unavailable'}
-              title={musicStatus === 'unavailable' ? 'Add the ambient music file to enable music' : 'Turn ambient music on or off'}
-            >
-              <span className="music-glyph" aria-hidden="true">♫</span>
-              <span>{musicStatus === 'unavailable' ? 'Audio unavailable' : isMusicEnabled ? 'Music on' : 'Music off'}</span>
-            </button>
-            <label className="volume-control" aria-label="Ambient music volume">
-              <span className="volume-icon" aria-hidden="true">◖</span>
-              <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={musicVolume}
-                onChange={handleMusicVolumeChange}
-                disabled={musicStatus === 'unavailable'}
-                aria-label="Music volume"
-              />
-            </label>
-          </div>
         </div>}
       </header>
 
       {experienceMode === 'welcome' && (
         <section className="welcome-card" aria-label="Start exploring ORBITAL">
           <span className="welcome-kicker">A SIMULATION OF SATELLITES WORKING TOGETHER</span>
-          <h2>See satellites work together.</h2>
+          <h2>ORBITAL</h2>
           <p>Watch satellites share a task and respond when an object passes nearby.</p>
           <div className="welcome-actions">
             <button type="button" className="start-demo-btn" onClick={handleStartDemo}>Start guided tour</button>
@@ -936,7 +912,33 @@ export default function App() {
       )}
 
       <footer className="hud-bottom">
-        {selectedSatellite ? (
+        <div className="hud-bottom-left">
+          <div className={`music-control ${musicStatus === 'unavailable' ? 'is-unavailable' : ''}`}>
+            <button
+              type="button"
+              className={`ctrl-btn music-toggle ${isMusicEnabled ? 'is-playing' : ''}`}
+              onClick={handleMusicToggle}
+              aria-pressed={isMusicEnabled}
+              disabled={musicStatus === 'unavailable'}
+              title={musicStatus === 'unavailable' ? 'Add the ambient music file to enable music' : 'Turn ambient music on or off'}
+            >
+              <span className="music-glyph" aria-hidden="true">♫</span>
+              <span>{musicStatus === 'unavailable' ? 'Audio unavailable' : isMusicEnabled ? 'Music On' : 'Music Off'}</span>
+            </button>
+            <label className="volume-control" aria-label="Ambient music volume">
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value={musicVolume}
+                onChange={handleMusicVolumeChange}
+                disabled={musicStatus === 'unavailable'}
+                aria-label="Music volume"
+              />
+            </label>
+          </div>
+          {selectedSatellite && (
           <section className="sat-readout" aria-live="polite" aria-label="Selected satellite details">
             <div className="sat-readout-row">
               <span className="sat-id">{displayId(selectedSatellite.id)}</span>
@@ -995,7 +997,9 @@ export default function App() {
             </dl>
             <p className="sat-sub">Simulated status · follows a circular path around Earth</p>
           </section>
-        ) : (
+          )}
+        </div>
+        {!selectedSatellite && (
           <p className="hud-hint">Drag to look around · Scroll or pinch to zoom · Select a satellite for details</p>
         )}
       </footer>
