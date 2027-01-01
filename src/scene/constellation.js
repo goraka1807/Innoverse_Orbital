@@ -21,6 +21,18 @@ const DEBRIS_COLOR_ALERT = 0xe09640;
 const LINK_COLOR_CONNECTED = 0x456b91;
 const LINK_COLOR_GROUP_A = 0x5c94c7;
 const LINK_COLOR_GROUP_B = 0xa88255;
+const DEBRIS_BASE_SIZE_MULTIPLIER = 4;
+
+function createSeededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 function buildOrbitLine(radius, inclinationDeg, raanDeg, color, opacity) {
   const inclinationRad = THREE.MathUtils.degToRad(inclinationDeg);
@@ -156,7 +168,8 @@ export function createConstellation() {
   let satelliteLocalTransform = new THREE.Matrix4();
   const debrisMap = new Map();
 
-  const debrisGeometry = new THREE.TetrahedronGeometry(0.038, 0);
+  // 4x the previous marker radius (0.038), with shared geometry for all debris.
+  const debrisGeometry = new THREE.TetrahedronGeometry(0.038 * DEBRIS_BASE_SIZE_MULTIPLIER, 0);
   const hitGeometry = new THREE.SphereGeometry(0.18, 12, 12);
   const hitMaterial = new THREE.MeshBasicMaterial({
     transparent: true,
@@ -231,6 +244,16 @@ export function createConstellation() {
   });
 
   // Build 6 synthetic debris markers
+  // Shuffle a deliberate small-to-large size profile deterministically so
+  // fragments vary by object but remain identical after resets/rebuilds.
+  const debrisSizeFactors = [1.0, 1.08, 1.18, 1.35, 1.58, 1.85];
+  const randomDebris = createSeededRandom(0x0b17de81);
+  for (let index = debrisSizeFactors.length - 1; index > 0; index--) {
+    const swapIndex = Math.floor(randomDebris() * (index + 1));
+    [debrisSizeFactors[index], debrisSizeFactors[swapIndex]] =
+      [debrisSizeFactors[swapIndex], debrisSizeFactors[index]];
+  }
+
   DEBRIS_CONFIGS.forEach((cfg) => {
     const material = new THREE.MeshStandardMaterial({
       color: DEBRIS_COLOR_DEFAULT,
@@ -239,7 +262,12 @@ export function createConstellation() {
     });
     const marker = new THREE.Mesh(debrisGeometry, material);
     group.add(marker);
-    debrisMap.set(cfg.id, { marker, material });
+    const sizeFactor = debrisSizeFactors[debrisMap.size];
+    debrisMap.set(cfg.id, {
+      marker,
+      material,
+      baseScale: sizeFactor,
+    });
   });
 
   // Dynamic communication link segments (connected vs Group A / Group B partition)
@@ -341,7 +369,7 @@ export function createConstellation() {
       entry.marker.position.set(debState.position.x, debState.position.y, debState.position.z);
       entry.marker.rotation.x = snapshot.simTime * 0.65;
       entry.marker.rotation.y = snapshot.simTime * 0.45;
-      entry.marker.scale.setScalar(debState.threatened ? 1.45 : 1);
+      entry.marker.scale.setScalar(entry.baseScale * (debState.threatened ? 1.45 : 1));
       entry.material.color.setHex(debState.threatened ? DEBRIS_COLOR_ALERT : DEBRIS_COLOR_DEFAULT);
     }
 
