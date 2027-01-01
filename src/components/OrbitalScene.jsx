@@ -12,6 +12,7 @@ import { getSimulationSnapshot } from '../sim/simulation.js';
 
 const EARTH_ASSET_URL = new URL('../../assests/blender/glb/orbital_earth_final.glb', import.meta.url).href;
 const SATELLITE_ASSET_URL = new URL('../../assests/blender/glb/satellite.glb', import.meta.url).href;
+const DEBRIS_ASSET_URL = new URL('../../assests/blender/glb/orbital_debris.glb', import.meta.url).href;
 const SUN_ASSET_URL = new URL('../../sun_model/glb/sun_model.glb', import.meta.url).href;
 
 function disposeModelResources(root) {
@@ -575,6 +576,39 @@ export default function OrbitalScene({
     constellationRef.current = constellation;
     scene.add(constellation.group);
     let satelliteAsset = null;
+    let debrisAsset = null;
+    const debrisLoader = new GLTFLoader();
+    debrisLoader.load(
+      DEBRIS_ASSET_URL,
+      (gltf) => {
+        if (disposed) {
+          disposeModelResources(gltf.scene);
+          return;
+        }
+        debrisAsset = gltf.scene;
+        debrisAsset.traverse((object) => {
+          if (!object.isMesh) return;
+          object.castShadow = true;
+          object.receiveShadow = true;
+          for (const material of Array.isArray(object.material)
+            ? object.material
+            : object.material
+              ? [object.material]
+              : []) {
+            const materialName = material.name.toLowerCase();
+            if (/signal red enamel|oxidized red coating|red indicator/.test(materialName)) {
+              material.emissive.setRGB(0.11, 0.001, 0.006);
+              material.emissiveIntensity = 0.3;
+              material.needsUpdate = true;
+            }
+          }
+        });
+        constellation.setDebrisAsset(debrisAsset);
+      },
+      undefined,
+      (error) => console.warn('[ORBITAL] Debris GLB unavailable; keeping fallback markers:', error)
+    );
+
     const satelliteLoader = new GLTFLoader();
     satelliteLoader.load(
       SATELLITE_ASSET_URL,
@@ -797,6 +831,7 @@ export default function OrbitalScene({
       if (earthAsset) disposeModelResources(earthAsset);
       if (sunAsset) disposeModelResources(sunAsset);
       if (satelliteAsset) disposeModelResources(satelliteAsset);
+      if (debrisAsset) disposeModelResources(debrisAsset);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

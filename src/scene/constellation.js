@@ -157,6 +157,46 @@ function buildSatelliteBatches(satelliteRoot, instanceCount) {
   };
 }
 
+function buildDebrisFragmentModel(sourceRoot, sourceMeshes, name) {
+  sourceRoot.updateMatrixWorld(true);
+  const rootInverse = sourceRoot.matrixWorld.clone().invert();
+  const fragmentBounds = new THREE.Box3();
+  const relativeMatrices = new Map();
+
+  for (const source of sourceMeshes) {
+    if (!source.geometry.boundingBox) source.geometry.computeBoundingBox();
+    const relativeMatrix = rootInverse.clone().multiply(source.matrixWorld);
+    relativeMatrices.set(source, relativeMatrix);
+    if (source.geometry.boundingBox) {
+      fragmentBounds.union(source.geometry.boundingBox.clone().applyMatrix4(relativeMatrix));
+    }
+  }
+
+  if (fragmentBounds.isEmpty()) return null;
+  const dimensions = fragmentBounds.getSize(new THREE.Vector3());
+  const maxDimension = Math.max(dimensions.x, dimensions.y, dimensions.z);
+  if (!Number.isFinite(maxDimension) || maxDimension <= 0) return null;
+
+  const center = fragmentBounds.getCenter(new THREE.Vector3());
+  const recenter = new THREE.Matrix4().makeTranslation(-center.x, -center.y, -center.z);
+  const model = new THREE.Group();
+  model.name = name;
+  for (const source of sourceMeshes) {
+    const mesh = source.clone(false);
+    mesh.matrixAutoUpdate = false;
+    mesh.matrix.multiplyMatrices(recenter, relativeMatrices.get(source));
+    mesh.matrixWorldNeedsUpdate = true;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    model.add(mesh);
+  }
+
+  // Match the former marker's nominal diameter; the existing per-debris size
+  // profile and alert enlargement are applied by the animated parent group.
+  model.scale.setScalar((0.038 * DEBRIS_BASE_SIZE_MULTIPLIER * 2) / maxDimension);
+  return model;
+}
+
 export function createConstellation() {
   const group = new THREE.Group();
   const orbitLines = [];
@@ -280,7 +320,7 @@ export function createConstellation() {
     satelliteEntries.push(entry);
   });
 
-  // Build 6 synthetic debris markers
+  // Build lightweight fallback markers. They remain hidden when the GLB loads.
   // Shuffle a deliberate small-to-large size profile deterministically so
   // fragments vary by object but remain identical after resets/rebuilds.
   const debrisSizeFactors = [1.0, 1.08, 1.18, 1.35, 1.58, 1.85];
@@ -300,12 +340,27 @@ export function createConstellation() {
       emissiveIntensity: 0.42,
     });
     const marker = new THREE.Mesh(debrisGeometry, material);
-    group.add(marker);
+    const visual = new THREE.Group();
+    visual.name = `${cfg.id} visual`;
+    visual.add(marker);
+    group.add(visual);
     const sizeFactor = debrisSizeFactors[debrisMap.size];
     debrisMap.set(cfg.id, {
-      marker,
+      visual,
+      fallbackMarker: marker,
       material,
-      baseScale: sizeFactor,
+      sizeFactor,
+      scaleJitter: 0.92 + randomDebris() * 0.16,
+      rotationOffset: new THREE.Euler(
+        randomDebris() * Math.PI * 2,
+        randomDebris() * Math.PI * 2,
+        randomDebris() * Math.PI * 2
+      ),
+      rotationSpeed: new THREE.Vector3(
+        0.48 + randomDebris() * 0.34,
+        0.32 + randomDebris() * 0.28,
+        0.2 + randomDebris() * 0.3
+      ),
     });
   });
 
@@ -362,6 +417,47 @@ export function createConstellation() {
     } catch (error) {
       console.error('[ORBITAL] Could not instance satellite GLB:', error);
     }
+  }
+
+  function setDebrisAsset(debrisRoot) {
+    const fragments = new Map();
+    // Blender's glTF exporter normalizes spaces in node names to underscores.
+    const fragmentName = /^Debris[_\s]+(\d+)[_\s]*\|/i;
+    debrisRoot.traverse((object) => {
+      if (!object.isMesh || !object.geometry) return;
+      const match = object.name.match(fragmentName);
+      if (!match) return;
+      const meshes = fragments.get(match[1]) ?? [];
+      meshes.push(object);
+      fragments.set(match[1], meshes);
+    });
+
+    const fragmentEntries = [...fragments.entries()].sort((a, b) => Number(a[0]) - Number(b[0]));
+    if (!fragmentEntries.length) {
+      console.warn('[ORBITAL] Debris GLB has no named fragment meshes; keeping fallback markers.');
+      return;
+    }
+
+    DEBRIS_CONFIGS.forEach((cfg, index) => {
+      const entry = debrisMap.get(cfg.id);
+      if (!entry) return;
+      // The generator labels each unique fragment in sequence (panel, truss,
+      // equipment bus, solar shard, antenna, thruster, ...). Sampling evenly
+      // keeps the six orbital objects visually distinct without duplicating
+      // the entire debris-cloud asset for every position.
+      const sourceIndex = Math.floor(index * fragmentEntries.length / DEBRIS_CONFIGS.length);
+      const [fragmentId, sourceMeshes] = fragmentEntries[sourceIndex];
+      const model = buildDebrisFragmentModel(
+        debrisRoot,
+        sourceMeshes,
+        `${cfg.id} imported fragment ${fragmentId}`
+      );
+      if (!model) return;
+
+      entry.fallbackMarker.visible = false;
+      entry.visual.add(model);
+      entry.model = model;
+    });
   }
 
   function setSelected(id) {
@@ -432,10 +528,15 @@ export function createConstellation() {
       if (!entry) continue;
       if (debState.threatened && !firstAlertDeb) firstAlertDeb = debState;
 
-      entry.marker.position.set(debState.position.x, debState.position.y, debState.position.z);
-      entry.marker.rotation.x = snapshot.simTime * 0.65;
-      entry.marker.rotation.y = snapshot.simTime * 0.45;
-      entry.marker.scale.setScalar(entry.baseScale * (debState.threatened ? 1.45 : 1));
+      entry.visual.position.set(debState.position.x, debState.position.y, debState.position.z);
+      entry.visual.rotation.set(
+        entry.rotationOffset.x + snapshot.simTime * entry.rotationSpeed.x,
+        entry.rotationOffset.y + snapshot.simTime * entry.rotationSpeed.y,
+        entry.rotationOffset.z + snapshot.simTime * entry.rotationSpeed.z
+      );
+      entry.visual.scale.setScalar(
+        entry.sizeFactor * entry.scaleJitter * (debState.threatened ? 1.45 : 1)
+      );
       entry.material.color.setHex(debState.threatened ? DEBRIS_COLOR_ALERT : DEBRIS_COLOR_DEFAULT);
     }
 
@@ -576,8 +677,11 @@ export function createConstellation() {
       line.geometry.dispose();
       line.material.dispose();
     });
-    debrisMap.forEach((entry) => entry.material.dispose());
+    debrisMap.forEach((entry) => {
+      group.remove(entry.visual);
+      entry.material.dispose();
+    });
   }
 
-  return { group, hitTargets, setSelected, setSatelliteAsset, applySnapshot, dispose };
+  return { group, hitTargets, setSelected, setSatelliteAsset, setDebrisAsset, applySnapshot, dispose };
 }
