@@ -18,14 +18,16 @@ function advance(coordinator, from, to, step = 0.25) {
   return { snapshot, agentState };
 }
 
-test('end-to-end demo sequence runs through real logic from overview to ledger verify', async () => {
-  assert.equal(getDemoTotalSeconds(), 120);
+test('end-to-end demo sequence presents real events and recovery from overview to ledger verify', async () => {
+  assert.equal(getDemoTotalSeconds(), 44);
   const stepIds = DEMO_STEPS.map((s) => s.id);
   assert.deepEqual(stepIds, [
     'overview',
+    'communication',
     'alert',
     'negotiation',
     'manoeuvres',
+    'outcome',
     'disconnect',
     'conflict',
     'reconnect',
@@ -41,14 +43,20 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     snapshot: initialSnapshot,
     agentState: initialAgent,
   });
-  assert.match(overviewCaption, /12 satellites/i);
+  assert.match(overviewCaption, /move around Earth in this simulated scene/i);
+
+  const communicationCaption = getDemoStepCaption('communication', {
+    snapshot: initialSnapshot,
+    agentState: initialAgent,
+  });
+  assert.match(communicationCaption, /asks other satellites to take over an observation task/i);
 
   // 2. Real debris alert
   const alertCaption = getDemoStepCaption('alert', {
     snapshot: initialSnapshot,
     agentState: initialAgent,
   });
-  assert.match(alertCaption, /SAT-07 \/ DEB-01/);
+  assert.match(alertCaption, /Satellite 7 and Debris object 1/i);
 
   // 3. Negotiation & 4. Manoeuvres
   const { snapshot: postNegSnap, agentState: postNeg } = advance(coordinator, 0.25, 3.0, 0.25);
@@ -56,7 +64,7 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     snapshot: postNegSnap,
     agentState: postNeg,
   });
-  assert.match(negCaption, /SAT-03/);
+  assert.match(negCaption, /Satellite 3/);
   assert.ok(postNeg.negotiation.bids.length > 0, 'real peers should submit bids');
   assert.ok(postNeg.negotiation.rejections.length > 0, 'ineligible peers should be rejected');
 
@@ -65,10 +73,16 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     agentState: postNeg,
   });
   assert.match(mnCaption, /rejected/i);
-  assert.match(mnCaption, /applied/i);
+  assert.match(mnCaption, /path change was made/i);
   assert.ok(postNeg.manoeuvre.evaluations.some((e) => !e.verdict.approved));
   assert.ok(postNeg.manoeuvre.evaluations.some((e) => e.verdict.approved));
   assert.equal(postNeg.manoeuvre.status, 'APPLIED');
+
+  const outcomeCaption = getDemoStepCaption('outcome', {
+    snapshot: postNegSnap,
+    agentState: postNeg,
+  });
+  assert.match(outcomeCaption, /warning ended/i);
 
   // 5. Disconnect
   const discState = coordinator.disconnect(3.25);
@@ -78,7 +92,7 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     snapshot: postNegSnap,
     agentState: discState,
   });
-  assert.match(discCaption, /Group A/i);
+  assert.match(discCaption, /two groups of satellites/i);
 
   // 6. Conflict after lease expiry
   const { snapshot: conflictSnap, agentState: conflictState } = advance(
@@ -91,7 +105,7 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     snapshot: conflictSnap,
     agentState: conflictState,
   });
-  assert.match(conflictCaption, /dual-owned/i);
+  assert.match(conflictCaption, /temporarily assigned/i);
   assert.ok(conflictState.messages.some((message) => message.type === 'PROVISIONAL_CLAIM'));
   assert.ok(conflictState.messages.some((message) => message.type === 'CONFLICT'));
 
@@ -114,5 +128,5 @@ test('end-to-end demo sequence runs through real logic from overview to ledger v
     agentState: reconState,
     ledgerStatus,
   });
-  assert.match(ledgerCaption, /Ledger verified/i);
+  assert.match(ledgerCaption, /action history passed its check/i);
 });
